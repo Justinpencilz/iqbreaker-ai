@@ -1,11 +1,8 @@
-/**
- * Technical indicators for IQ Option signal analysis.
- *
- * Strategy: 3-indicator confluence
- * 1. RSI (14) — momentum / overbought-oversold
- * 2. EMA crossover (9 / 21) — trend direction
- * 3. Stochastic (14, 3, 3) — momentum confirmation
- */
+export interface Candle {
+  close: number;
+  min: number;
+  max: number;
+}
 
 export interface AnalysisResult {
   direction: 'call' | 'put';
@@ -13,17 +10,19 @@ export interface AnalysisResult {
   details: string[];
 }
 
-/**
- * Run full analysis on a close-price series.
- * Returns direction + confidence score.
- */
-export function analyze(closes: number[]): AnalysisResult | null {
-  if (closes.length < 30) return null;
+const INDICATOR_COUNT = 3;
+
+export function analyze(candles: Candle[]): AnalysisResult | null {
+  if (candles.length < 30) return null;
+
+  const closes = candles.map(c => c.close);
+  const highs = candles.map(c => c.max);
+  const lows = candles.map(c => c.min);
 
   const rsi = computeRSI(closes, 14);
   const ema9 = computeEMA(closes, 9);
   const ema21 = computeEMA(closes, 21);
-  const stoch = computeStochastic(closes, 14, 3, 3);
+  const stoch = computeStochastic(closes, highs, lows, 14, 3, 3);
 
   const votes: string[] = [];
 
@@ -75,11 +74,11 @@ export function analyze(closes: number[]): AnalysisResult | null {
   const bullScore = votes.filter(v => v.includes('C+')).length;
   const bearScore = votes.filter(v => v.includes('S-')).length;
 
-  const totalScored = bullScore + bearScore;
-  if (totalScored === 0) return null;
+  if (bullScore === bearScore) return null;
 
   const direction: 'call' | 'put' = bullScore > bearScore ? 'call' : 'put';
-  const confidence = Math.round((Math.max(bullScore, bearScore) / totalScored) * 100);
+  // Divide by total indicator count so neutral votes reduce confidence correctly
+  const confidence = Math.round((Math.max(bullScore, bearScore) / INDICATOR_COUNT) * 100);
 
   return { direction, confidence, details: votes };
 }
@@ -127,15 +126,16 @@ interface StochasticResult {
 
 function computeStochastic(
   closes: number[],
+  highs: number[],
+  lows: number[],
   kPeriod: number,
   dPeriod: number,
   slowing: number,
 ): StochasticResult {
   const rawK: number[] = [];
   for (let i = kPeriod - 1; i < closes.length; i++) {
-    const slice = closes.slice(i - kPeriod + 1, i + 1);
-    const high = Math.max(...slice);
-    const low = Math.min(...slice);
+    const high = Math.max(...highs.slice(i - kPeriod + 1, i + 1));
+    const low = Math.min(...lows.slice(i - kPeriod + 1, i + 1));
     const current = closes[i];
     if (high === low) {
       rawK.push(50);

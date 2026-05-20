@@ -48,8 +48,7 @@ async function scanForSignal(): Promise<TradeSession | null> {
       const candles = await getCandles(sdk, active.id, CONFIG.candleTimeframeSec, CONFIG.candleCount);
       if (candles.length < 30) continue;
 
-      const closes = candles.map(c => c.close);
-      const result = analyze(closes);
+      const result = analyze(candles);
       if (!result || result.confidence < CONFIG.minConfidence) continue;
 
       // Build trade session
@@ -74,7 +73,7 @@ async function scanForSignal(): Promise<TradeSession | null> {
   } catch (err) {
     console.error('[scan] Error:', err);
   } finally {
-    await sdk.shutdown();
+    if (sdk) await sdk.shutdown();
   }
 
   return null;
@@ -96,7 +95,7 @@ async function runTradeSession(session: TradeSession): Promise<void> {
 
     // Wait until this level's scheduled time
     if (level > 0) {
-      const waitMs = msUntil(session.levelTimes[level]);
+      const waitMs = msUntil(session.levelTimes[level - 1]);
       if (waitMs > 1000) {
         console.log(`[session] Level ${level + 1} in ${Math.round(waitMs / 1000)}s`);
         await sleep(waitMs);

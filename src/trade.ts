@@ -14,9 +14,6 @@ export interface TradeResult {
   error?: string;
 }
 
-const normTicker = (s: string) =>
-  s.toUpperCase().replace(/^front\./i, '').replace(/[-\/\s]/g, '');
-
 /**
  * Place a single binary option trade.
  * Uses a fresh SDK connection per call.

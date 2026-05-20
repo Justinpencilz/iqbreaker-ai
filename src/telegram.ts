@@ -80,7 +80,7 @@ export async function sendResult(
   try {
     await bot.telegram.sendMessage(
       CONFIG.channelId,
-      `${emoji} L${level} — ${pair} ${direction}\n   ${status} | PnL: $${pnl.toFixed(2)}`,
+      `${emoji} L${level} — ${pair} ${direction}\n${status} | PnL: $${pnl.toFixed(2)}`,
     );
   } catch { /* silent */ }
 }
