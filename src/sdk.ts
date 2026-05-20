@@ -37,8 +37,8 @@ export async function getCandles(
 }
 
 /**
- * Resolve a pair string (e.g. "EURUSD-OTC") to an active instrument.
- * Returns the active object or null.
+ * Resolve a pair string (e.g. "EURUSD-OTC") to an active instrument using turboOptions.
+ * Used for analysis (candle data).
  */
 export async function resolveActive(
   sdk: ClientSdk,
@@ -50,6 +50,27 @@ export async function resolveActive(
 
   const normalizedInput = normTicker(pair);
   const active = turboOptions.getActives().find(a =>
+    normTicker(a.ticker) === normalizedInput ||
+    normTicker(a.localizationKey) === normalizedInput
+  );
+
+  return active ?? null;
+}
+
+/**
+ * Resolve a pair using blitzOptions (for trade execution).
+ * Blitz options may have different active IDs than turbo options.
+ */
+export async function resolveActiveForTrade(
+  sdk: ClientSdk,
+  pair: string,
+): Promise<{ id: number; ticker: string; localizationKey: string; canBeBoughtAt(t: Date): boolean; expirationTimes: number[] } | null> {
+  const blitzOptions = await (sdk as any).blitzOptions();
+  const normTicker = (s: string) =>
+    s.toUpperCase().replace(/^front\./i, '').replace(/[-/\s]/g, '');
+
+  const normalizedInput = normTicker(pair);
+  const active = blitzOptions.getActives().find((a: any) =>
     normTicker(a.ticker) === normalizedInput ||
     normTicker(a.localizationKey) === normalizedInput
   );

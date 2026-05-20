@@ -132,8 +132,8 @@ async function runTradeSession(session: TradeSession): Promise<void> {
 
     console.log(`[session] L${level + 1}: ${tradeResult.status} PnL=$${tradeResult.pnl.toFixed(2)}`);
 
-    // If WIN or TIE, stop martingale
-    if (tradeResult.status === 'WIN' || tradeResult.status === 'TIE') break;
+    // If WIN, TIE, or ERROR, stop martingale chain
+    if (tradeResult.status === 'WIN' || tradeResult.status === 'TIE' || tradeResult.status === 'ERROR') break;
   }
 
   // Send session summary

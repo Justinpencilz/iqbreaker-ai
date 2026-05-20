@@ -1,5 +1,5 @@
 import { CONFIG } from './config.js';
-import { createSdk, resolveActive } from './sdk.js';
+import { createSdk, resolveActiveForTrade } from './sdk.js';
 import type { ClientSdk } from '@quadcode-tech/client-sdk-js';
 
 // SDK facade types
@@ -50,16 +50,12 @@ export async function executeTrade(
   }
 
   try {
-    const active = await resolveActive(sdk, pair);
-    if (!active) {
-      return { status: 'ERROR', pnl: 0, error: `Unknown pair: ${pair}` };
+    const activeObj = await resolveActiveForTrade(sdk, pair);
+    if (!activeObj) {
+      return { status: 'ERROR', pnl: 0, error: `Unknown pair in BlitzOptions: ${pair}` };
     }
 
     const blitzOptions = await (sdk as any).blitzOptions() as BlitzOptions;
-    const activeObj = blitzOptions.getActives().find(a => a.id === active.id);
-    if (!activeObj) {
-      return { status: 'ERROR', pnl: 0, error: `${pair} not available in BlitzOptions` };
-    }
 
     // Check if this expiry is available
     if (!activeObj.expirationTimes.includes(expirySec)) {
@@ -97,6 +93,7 @@ export async function executeTrade(
 
     return result;
   } catch (err: any) {
+    console.error(`[trade] ERROR: ${err?.message ?? err}`);
     return { status: 'ERROR', pnl: 0, error: `${err?.message ?? err}` };
   } finally {
     await sdk.shutdown();
