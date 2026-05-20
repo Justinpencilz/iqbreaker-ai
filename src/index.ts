@@ -2,125 +2,189 @@ import 'dotenv/config';
 import { CONFIG } from './config.js';
 import { createSdk, getCandles, resolveActive } from './sdk.js';
 import { analyze } from './analysis.js';
-import { initTelegram, sendSignal, sendLog } from './telegram.js';
-
-// Prevent sending duplicate signals for the same pair+direction
-const lastSent = new Map<string, number>(); // key -> timestamp
-const COOLDOWN_MS = 10 * 60 * 1000; // 10min between same pair+direction signals
+import {
+  initTelegram, sendSignal, sendResult, sendSummary, sendLog,
+  type TradeSession,
+} from './telegram.js';
+import { executeTrade, type TradeResult } from './trade.js';
 
 let running = true;
-
 process.on('SIGINT', () => { running = false; });
 process.on('SIGTERM', () => { running = false; });
 
-async function checkSignals(): Promise<void> {
+// ---- Helpers ----
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(r => setTimeout(r, ms));
+}
+
+function msUntil(d: Date): number {
+  return Math.max(0, d.getTime() - Date.now());
+}
+
+function addMinutes(d: Date, m: number): Date {
+  return new Date(d.getTime() + m * 60 * 1000);
+}
+
+// ---- Signal scanning ----
+
+async function scanForSignal(): Promise<TradeSession | null> {
   let sdk;
   try {
     sdk = await createSdk();
   } catch (err) {
-    console.error('[check] SDK connection failed:', err);
-    return;
+    console.error('[scan] SDK connection failed:', err);
+    return null;
   }
 
   try {
     for (const pair of CONFIG.watchedPairs) {
       const active = await resolveActive(sdk, pair);
       if (!active) {
-        console.warn(`[check] Unknown pair: ${pair}`);
+        console.warn(`[scan] Unknown pair: ${pair}`);
         continue;
       }
 
       const candles = await getCandles(sdk, active.id, CONFIG.candleTimeframeSec, CONFIG.candleCount);
-      if (candles.length < 30) {
-        console.warn(`[check] ${pair}: only ${candles.length} candles, skipping`);
-        continue;
-      }
+      if (candles.length < 30) continue;
 
       const closes = candles.map(c => c.close);
       const result = analyze(closes);
-      if (!result) {
-        console.log(`[check] ${pair}: no clear signal`);
-        continue;
-      }
+      if (!result || result.confidence < CONFIG.minConfidence) continue;
 
-      if (result.confidence < CONFIG.minConfidence) {
-        console.log(`[check] ${pair}: ${result.direction} @ ${result.confidence}% — below threshold`);
-        continue;
-      }
+      // Build trade session
+      const now = new Date();
+      const entryTime = addMinutes(now, CONFIG.prepMinutes);
+      const levelTimes = [
+        entryTime,
+        addMinutes(entryTime, CONFIG.expirySec / 60),
+        addMinutes(entryTime, 2 * CONFIG.expirySec / 60),
+      ];
 
-      // Dedup check: same pair+direction within cooldown
-      const dedupKey = `${pair}:${result.direction}`;
-      const lastTime = lastSent.get(dedupKey) ?? 0;
-      if (Date.now() - lastTime < COOLDOWN_MS) {
-        console.log(`[check] ${pair}: ${result.direction} — within cooldown, skipping`);
-        continue;
-      }
-
-      // Find available expiry for this pair
-      const turboOptions = await sdk.turboOptions();
-      const activeObj = turboOptions.getActives().find(a => a.id === active.id);
-      const expirySec = activeObj?.expirationTimes?.[0] ?? 60;
-
-      // Send the signal
-      const sent = await sendSignal({
+      console.log(`[scan] SIGNAL: ${pair} ${result.direction} @ ${result.confidence}% — entry in ${CONFIG.prepMinutes}m`);
+      return {
         pair,
         direction: result.direction,
         confidence: result.confidence,
-        expirySec,
-        details: result.details,
-      });
-
-      if (sent) {
-        lastSent.set(dedupKey, Date.now());
-        console.log(`[signal] ${pair}: ${result.direction} @ ${result.confidence}% ✅`);
-      }
+        entryTime,
+        levelTimes,
+      };
     }
   } catch (err) {
-    console.error('[check] Analysis error:', err);
+    console.error('[scan] Error:', err);
   } finally {
     await sdk.shutdown();
   }
+
+  return null;
 }
 
-async function main(): Promise<void> {
-  if (!CONFIG.ssid) {
-    console.error('FATAL: IQ_SSID is not set in .env');
-    process.exit(1);
+// ---- Trade session execution ----
+
+async function runTradeSession(session: TradeSession): Promise<void> {
+  console.log(`[session] ${session.pair} ${session.direction} — waiting ${CONFIG.prepMinutes}m for entry...`);
+
+  // Wait until entry time
+  await sleep(msUntil(session.entryTime));
+  if (!running) return;
+
+  const results: { level: number; status: string; amount: number; pnl: number }[] = [];
+
+  for (let level = 0; level < 3; level++) {
+    if (!running) break;
+
+    // Wait until this level's scheduled time
+    if (level > 0) {
+      const waitMs = msUntil(session.levelTimes[level]);
+      if (waitMs > 1000) {
+        console.log(`[session] Level ${level + 1} in ${Math.round(waitMs / 1000)}s`);
+        await sleep(waitMs);
+        if (!running) break;
+      }
+    }
+
+    const amount = CONFIG.baseAmount * CONFIG.martingaleMultipliers[level];
+    console.log(`[session] L${level + 1}: ${session.pair} ${session.direction} $${amount}`);
+
+    const tradeResult: TradeResult = await executeTrade(
+      session.pair,
+      session.direction,
+      amount,
+      CONFIG.expirySec,
+    );
+
+    // Save & report
+    results.push({
+      level: level + 1,
+      status: tradeResult.status,
+      amount,
+      pnl: tradeResult.pnl,
+    });
+
+    await sendResult(
+      session.pair,
+      level + 1,
+      tradeResult.status,
+      session.direction.toUpperCase(),
+      tradeResult.pnl,
+    );
+
+    console.log(`[session] L${level + 1}: ${tradeResult.status} PnL=$${tradeResult.pnl.toFixed(2)}`);
+
+    // If WIN or TIE, stop martingale
+    if (tradeResult.status === 'WIN' || tradeResult.status === 'TIE') break;
   }
-  if (!CONFIG.botToken || !CONFIG.channelId) {
-    console.error('FATAL: BOT_TOKEN or CHANNEL_ID not set in .env');
+
+  // Send session summary
+  await sendSummary(session.pair, session.direction.toUpperCase(), results);
+  console.log(`[session] ${session.pair} done — ${results.filter(r => r.status === 'WIN').length}W / ${results.filter(r => r.status === 'LOSS').length}L`);
+}
+
+// ---- Main loop ----
+
+async function main(): Promise<void> {
+  if (!CONFIG.ssid || !CONFIG.botToken || !CONFIG.channelId) {
+    console.error('FATAL: Missing IQ_SSID, BOT_TOKEN, or CHANNEL_ID in .env');
     process.exit(1);
   }
 
   initTelegram();
+  await sendLog('🟢 VELTRIX bot started — tracking mode');
 
-  console.log(`🚀 VELTRIX signal bot started`);
+  console.log(`🚀 VELTRIX bot`);
   console.log(`   Pairs: ${CONFIG.watchedPairs.join(', ')}`);
-  console.log(`   Interval: ${CONFIG.checkIntervalMs / 1000}s`);
   console.log(`   Min confidence: ${CONFIG.minConfidence}%`);
-  console.log(`   Channel: ${CONFIG.channelId}`);
+  console.log(`   Prep time: ${CONFIG.prepMinutes}min | Expiry: ${CONFIG.expirySec / 60}min`);
+  console.log(`   Balance: ${CONFIG.balanceType} | Base amount: $${CONFIG.baseAmount}`);
+  console.log(`   Martingale: ${CONFIG.martingaleMultipliers.join('x, ')}x`);
 
-  await sendLog('🟢 VELTRIX signal bot started');
-
-  // Immediate first check, then every interval
   while (running) {
-    const start = Date.now();
-    await checkSignals();
-    const elapsed = Date.now() - start;
+    // 1. Scan for a signal
+    const signal = await scanForSignal();
+    if (!signal) {
+      // No signal — wait 60s, try again
+      if (running) await sleep(60_000);
+      continue;
+    }
 
-    if (!running) break;
+    // 2. Send signal to channel
+    const sent = await sendSignal(signal);
+    if (!sent) {
+      console.error('[main] Failed to send signal to channel');
+      if (running) await sleep(60_000);
+      continue;
+    }
 
-    const remaining = Math.max(1000, CONFIG.checkIntervalMs - elapsed);
-    console.log(`[main] Check complete in ${elapsed}ms. Next in ${Math.round(remaining / 1000)}s`);
-    await sleep(remaining);
+    // 3. Run the full trade session (prep → entry → martingale → results)
+    await runTradeSession(signal);
+
+    // 4. Cooldown before next scan (avoid immediate re-signal)
+    console.log('[main] Session complete. Cooling down 2min...');
+    if (running) await sleep(120_000);
   }
 
-  await sendLog('🔴 VELTRIX signal bot stopped');
+  await sendLog('🔴 VELTRIX bot stopped');
   console.log('VELTRIX stopped gracefully');
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 main().catch(err => {
