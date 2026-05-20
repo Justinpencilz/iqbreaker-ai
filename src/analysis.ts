@@ -1,0 +1,166 @@
+/**
+ * Technical indicators for IQ Option signal analysis.
+ *
+ * Strategy: 3-indicator confluence
+ * 1. RSI (14) — momentum / overbought-oversold
+ * 2. EMA crossover (9 / 21) — trend direction
+ * 3. Stochastic (14, 3, 3) — momentum confirmation
+ */
+
+export interface AnalysisResult {
+  direction: 'call' | 'put';
+  confidence: number; // 0–100
+  details: string[];
+}
+
+/**
+ * Run full analysis on a close-price series.
+ * Returns direction + confidence score.
+ */
+export function analyze(closes: number[]): AnalysisResult | null {
+  if (closes.length < 30) return null;
+
+  const rsi = computeRSI(closes, 14);
+  const ema9 = computeEMA(closes, 9);
+  const ema21 = computeEMA(closes, 21);
+  const stoch = computeStochastic(closes, 14, 3, 3);
+
+  const votes: string[] = [];
+
+  // --- RSI vote ---
+  const rsiBull = rsi > 50 && rsi < 70;
+  const rsiBear = rsi < 50 && rsi > 30;
+  if (rsi > 70) {
+    votes.push('overbought S-');
+  } else if (rsi < 30) {
+    votes.push('oversold C+');
+  } else if (rsiBull) {
+    votes.push('RSI C+');
+  } else if (rsiBear) {
+    votes.push('RSI S-');
+  } else {
+    votes.push('RSI neutral');
+  }
+
+  // --- EMA crossover vote ---
+  const emaBull = ema9 > ema21;
+  if (emaBull) {
+    votes.push('EMA C+');
+  } else {
+    votes.push('EMA S-');
+  }
+
+  // --- Stochastic vote ---
+  // %K above 80 = overbought, below 20 = oversold
+  // Cross above 20 = bullish, cross below 80 = bearish
+  const stochBull = stoch.k < 20 || (stoch.k > stoch.d && stoch.k < 80);
+  const stochBear = stoch.k > 80 || (stoch.k < stoch.d && stoch.k > 20);
+  if (stoch.k > 80) {
+    votes.push('stoch overbought S-');
+  } else if (stoch.k < 20) {
+    votes.push('stoch oversold C+');
+  } else if (stochBull && stoch.kPrev < 20) {
+    votes.push('stoch C+');
+  } else if (stochBear && stoch.kPrev > 80) {
+    votes.push('stoch S-');
+  } else if (stochBull) {
+    votes.push('stoch C+');
+  } else if (stochBear) {
+    votes.push('stoch S-');
+  } else {
+    votes.push('stoch neutral');
+  }
+
+  // --- Tally bullish vs bearish votes ---
+  const bullScore = votes.filter(v => v.includes('C+')).length;
+  const bearScore = votes.filter(v => v.includes('S-')).length;
+
+  const totalScored = bullScore + bearScore;
+  if (totalScored === 0) return null;
+
+  const direction: 'call' | 'put' = bullScore > bearScore ? 'call' : 'put';
+  const confidence = Math.round((Math.max(bullScore, bearScore) / totalScored) * 100);
+
+  return { direction, confidence, details: votes };
+}
+
+// ----- Individual indicator implementations -----
+
+function computeRSI(closes: number[], period: number): number {
+  const changes: number[] = [];
+  for (let i = 1; i < closes.length; i++) {
+    changes.push(closes[i] - closes[i - 1]);
+  }
+  let avgGain = 0;
+  let avgLoss = 0;
+  for (let i = 0; i < period; i++) {
+    if (changes[i] > 0) avgGain += changes[i];
+    else avgLoss += -changes[i];
+  }
+  avgGain /= period;
+  avgLoss /= period;
+  for (let i = period; i < changes.length; i++) {
+    const gain = changes[i] > 0 ? changes[i] : 0;
+    const loss = changes[i] < 0 ? -changes[i] : 0;
+    avgGain = (avgGain * (period - 1) + gain) / period;
+    avgLoss = (avgLoss * (period - 1) + loss) / period;
+  }
+  if (avgLoss === 0) return 100;
+  return 100 - 100 / (1 + avgGain / avgLoss);
+}
+
+function computeEMA(closes: number[], period: number): number {
+  if (closes.length < period) return closes[closes.length - 1] ?? 0;
+  const k = 2 / (period + 1);
+  let ema = closes.slice(0, period).reduce((s, v) => s + v, 0) / period;
+  for (let i = period; i < closes.length; i++) {
+    ema = closes[i] * k + ema * (1 - k);
+  }
+  return ema;
+}
+
+interface StochasticResult {
+  k: number;
+  d: number;
+  kPrev: number;
+}
+
+function computeStochastic(
+  closes: number[],
+  kPeriod: number,
+  dPeriod: number,
+  slowing: number,
+): StochasticResult {
+  const rawK: number[] = [];
+  for (let i = kPeriod - 1; i < closes.length; i++) {
+    const slice = closes.slice(i - kPeriod + 1, i + 1);
+    const high = Math.max(...slice);
+    const low = Math.min(...slice);
+    const current = closes[i];
+    if (high === low) {
+      rawK.push(50);
+    } else {
+      rawK.push(((current - low) / (high - low)) * 100);
+    }
+  }
+
+  // Slow %K = SMA of rawK
+  const smoothedK: number[] = [];
+  for (let i = slowing - 1; i < rawK.length; i++) {
+    const slice = rawK.slice(i - slowing + 1, i + 1);
+    smoothedK.push(slice.reduce((s, v) => s + v, 0) / slice.length);
+  }
+
+  // %D = SMA of smoothedK
+  const finalD: number[] = [];
+  for (let i = dPeriod - 1; i < smoothedK.length; i++) {
+    const slice = smoothedK.slice(i - dPeriod + 1, i + 1);
+    finalD.push(slice.reduce((s, v) => s + v, 0) / slice.length);
+  }
+
+  const currentK = smoothedK[smoothedK.length - 1] ?? 50;
+  const prevK = smoothedK.length > 1 ? smoothedK[smoothedK.length - 2] : currentK;
+  const currentD = finalD[finalD.length - 1] ?? 50;
+
+  return { k: currentK, d: currentD, kPrev: prevK };
+}
