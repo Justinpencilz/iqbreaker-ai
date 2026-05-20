@@ -1,12 +1,11 @@
 import { CONFIG } from './config.js';
-import type { ClientSdk } from '@quadcode-tech/client-sdk-js';
+import { ClientSdk, SsidAuthMethod, type BlitzOptionsActive } from '@quadcode-tech/client-sdk-js';
 
 /**
  * Creates an SDK instance connected to IQ Option.
  * Caller is responsible for calling shutdown() when done.
  */
 export async function createSdk(): Promise<ClientSdk> {
-  const { ClientSdk, SsidAuthMethod } = await import('@quadcode-tech/client-sdk-js');
 
   const sdk = await Promise.race([
     ClientSdk.create(
@@ -64,13 +63,13 @@ export async function resolveActive(
 export async function resolveActiveForTrade(
   sdk: ClientSdk,
   pair: string,
-): Promise<{ id: number; ticker: string; localizationKey: string; canBeBoughtAt(t: Date): boolean; expirationTimes: number[] } | null> {
-  const blitzOptions = await (sdk as any).blitzOptions();
+): Promise<BlitzOptionsActive | null> {
+  const blitzOptions = await sdk.blitzOptions();
   const normTicker = (s: string) =>
     s.toUpperCase().replace(/^front\./i, '').replace(/[-/\s]/g, '');
 
   const normalizedInput = normTicker(pair);
-  const active = blitzOptions.getActives().find((a: any) =>
+  const active = blitzOptions.getActives().find(a =>
     normTicker(a.ticker) === normalizedInput ||
     normTicker(a.localizationKey) === normalizedInput
   );

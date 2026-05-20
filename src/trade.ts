@@ -1,27 +1,12 @@
 import { CONFIG } from './config.js';
 import { createSdk, resolveActiveForTrade } from './sdk.js';
-import type { ClientSdk } from '@quadcode-tech/client-sdk-js';
-
-// SDK facade types
-interface BlitzOptions {
-  getActives(): ActiveBlitz[];
-  buy(active: ActiveBlitz, direction: number, expiry: number, amount: number, balance: any): Promise<{ id: number }>;
-}
-interface ActiveBlitz {
-  id: number;
-  ticker: string;
-  localizationKey: string;
-  canBeBoughtAt(t: Date): boolean;
-  expirationTimes: number[];
-}
-interface Positions {
-  getOpenedPositions(): any[];
-  subscribeOnUpdatePosition(cb: Function): void;
-  unsubscribeOnUpdatePosition(cb: Function): void;
-}
-
-const BlitzOptionsDirection = { Call: 0, Put: 1 };
-const BalanceType = { Real: 0, Demo: 1 };
+import {
+  BlitzOptionsDirection,
+  BalanceType,
+  type ClientSdk,
+  type Positions,
+  type Position,
+} from '@quadcode-tech/client-sdk-js';
 
 export interface TradeResult {
   status: 'WIN' | 'LOSS' | 'TIE' | 'ERROR';
@@ -55,12 +40,11 @@ export async function executeTrade(
       return { status: 'ERROR', pnl: 0, error: `Unknown pair in BlitzOptions: ${pair}` };
     }
 
-    const blitzOptions = await (sdk as any).blitzOptions() as BlitzOptions;
+    const blitzOptions = await sdk.blitzOptions();
 
     // Check if this expiry is available
     if (!activeObj.expirationTimes.includes(expirySec)) {
-      // Fallback to nearest available
-      const available = activeObj.expirationTimes.sort((a, b) => a - b);
+      const available = [...activeObj.expirationTimes].sort((a, b) => a - b);
       expirySec = available.find(e => e >= expirySec) ?? available[0] ?? expirySec;
     }
 
@@ -69,20 +53,14 @@ export async function executeTrade(
       return { status: 'ERROR', pnl: 0, error: `${pair} market closed` };
     }
 
-    const positions = await (sdk as any).positions() as Positions;
-    const balances = await (sdk as any).balances();
+    const positions = await sdk.positions();
+    const balances = await sdk.balances();
 
-    const wantLive = CONFIG.balanceType === 'live';
-    let selectedBalance = balances.getBalances().find((b: any) =>
-      b.type === (wantLive ? BalanceType.Real : BalanceType.Demo)
-    );
+    const wantDemo = CONFIG.balanceType !== 'live';
+    const wantType = wantDemo ? BalanceType.Demo : BalanceType.Real;
+    const selectedBalance = balances.getBalances().find(b => b.type === wantType);
     if (!selectedBalance) {
-      selectedBalance = balances.getBalances().find((b: any) =>
-        b.type === undefined || b.type === (wantLive ? BalanceType.Real : BalanceType.Demo)
-      );
-    }
-    if (!selectedBalance) {
-      return { status: 'ERROR', pnl: 0, error: wantLive ? 'No real balance' : 'No demo balance' };
+      return { status: 'ERROR', pnl: 0, error: wantDemo ? 'No demo balance' : 'No real balance' };
     }
 
     const dir = direction === 'call' ? BlitzOptionsDirection.Call : BlitzOptionsDirection.Put;
@@ -114,6 +92,7 @@ function waitForResult(
       done = true;
       clearTimeout(timer);
       clearInterval(poll);
+      positions.unsubscribeOnUpdatePosition(callback);
       resolve(result);
     };
 
@@ -121,21 +100,23 @@ function waitForResult(
       finish({ status: 'ERROR', pnl: 0, error: 'Result timeout' });
     }, timeoutSec * 1000);
 
-    const existing = positions.getOpenedPositions().find((p: any) =>
-      p.orderIds?.includes(optionId)
-    );
+    const resolveFromPosition = (pos: Position) => {
+      const pnl = pos.closeProfit ?? 0;
+      const reason = pos.closeReason ?? '';
+      const status: TradeResult['status'] =
+        reason === 'win' ? 'WIN' : reason === 'equal' ? 'TIE' : 'LOSS';
+      finish({ status, pnl });
+    };
+
+    const existing = positions.getOpenedPositions().find(p => p.orderIds?.includes(optionId));
     if (existing) externalId = existing.externalId;
 
-    const callback = (pos: any) => {
+    const callback = (pos: Position) => {
       if (externalId === undefined && pos.orderIds?.includes(optionId)) {
         externalId = pos.externalId;
       }
       if (externalId !== undefined && pos.externalId === externalId && pos.status === 'closed') {
-        const pnl = pos.closeProfit ?? 0;
-        const reason = pos.closeReason ?? '';
-        const status: TradeResult['status'] =
-          reason === 'win' ? 'WIN' : reason === 'equal' ? 'TIE' : 'LOSS';
-        finish({ status, pnl });
+        resolveFromPosition(pos);
       }
     };
 
@@ -144,17 +125,13 @@ function waitForResult(
     const poll = setInterval(() => {
       const opened = positions.getOpenedPositions();
       if (externalId === undefined) {
-        const match = opened.find((p: any) => p.orderIds?.includes(optionId));
+        const match = opened.find(p => p.orderIds?.includes(optionId));
         if (match) externalId = match.externalId;
       }
       if (externalId !== undefined) {
-        const pos = opened.find((p: any) => p.externalId === externalId);
+        const pos = opened.find(p => p.externalId === externalId);
         if (pos?.status === 'closed') {
-          const pnl = pos.closeProfit ?? 0;
-          const reason = pos.closeReason ?? '';
-          const status: TradeResult['status'] =
-            reason === 'win' ? 'WIN' : reason === 'equal' ? 'TIE' : 'LOSS';
-          finish({ status, pnl });
+          resolveFromPosition(pos);
         }
       }
     }, 5_000);
