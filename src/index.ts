@@ -55,10 +55,11 @@ async function scanForSignal(): Promise<TradeSession | null> {
       // Build trade session
       const now = new Date();
       const entryTime = addMinutes(now, CONFIG.prepMinutes);
+      const interval = CONFIG.expirySec / 60; // 5 min
       const levelTimes = [
-        entryTime,
-        addMinutes(entryTime, CONFIG.expirySec / 60),
-        addMinutes(entryTime, 2 * CONFIG.expirySec / 60),
+        addMinutes(entryTime, interval),
+        addMinutes(entryTime, 2 * interval),
+        addMinutes(entryTime, 3 * interval),
       ];
 
       console.log(`[scan] SIGNAL: ${pair} ${result.direction} @ ${result.confidence}% — entry in ${CONFIG.prepMinutes}m`);

@@ -42,7 +42,7 @@ export async function sendSignal(session: TradeSession): Promise<boolean> {
   const expiryMin = CONFIG.expirySec / 60;
   const entryStr = formatTime(session.entryTime);
   const martingaleLines = session.levelTimes.map((t, i) =>
-    `• Level ${i + 1} → ${formatTime(t)} WAT`
+    `• Level ${i + 1} → ${formatTime(t)}`
   );
 
   const lines = [
