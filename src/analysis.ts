@@ -24,24 +24,24 @@ export function analyze(candles: Candle[]): AnalysisResult | null {
 
   const votes: string[] = [];
 
-  // --- RSI vote ---
-  const rsiBull = rsi > 50 && rsi < 70;
-  const rsiBear = rsi < 50 && rsi > 30;
-  if (rsi > 70) {
+  // --- RSI vote (tightened thresholds) ---
+  if (rsi > 75) {
     votes.push('overbought S-');
-  } else if (rsi < 30) {
+  } else if (rsi < 25) {
     votes.push('oversold C+');
-  } else if (rsiBull) {
+  } else if (rsi > 55) {
     votes.push('RSI C+');
-  } else if (rsiBear) {
+  } else if (rsi < 45) {
     votes.push('RSI S-');
   } else {
-    votes.push('RSI neutral');
+    votes.push('RSI neutral'); // 45–55 dead zone
   }
 
-  // --- EMA crossover vote ---
-  const emaBull = ema9 > ema21;
-  if (emaBull) {
+  // --- EMA crossover vote + minimum spread filter ---
+  const emaSpread = Math.abs(ema9 - ema21) / ema21;
+  if (emaSpread < 0.001) {
+    votes.push('EMA neutral'); // EMAs too close — no reliable trend
+  } else if (ema9 > ema21) {
     votes.push('EMA C+');
   } else {
     votes.push('EMA S-');

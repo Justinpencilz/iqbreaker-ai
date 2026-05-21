@@ -11,22 +11,13 @@ export const CONFIG = {
   botToken: process.env.BOT_TOKEN || '',
   channelId: process.env.CHANNEL_ID || '',
 
+  /** Signal gate — scan all pairs, send best signal, then wait */
+  gateWindowMs: parseInt(process.env.GATE_WINDOW_MS || '300000', 10), // 5 min default
+
   /** Signal engine */
   minConfidence: parseInt(process.env.MIN_CONFIDENCE || '60', 10),
   prepMinutes: parseInt(process.env.PREP_MINUTES || '5', 10),
   expirySec: parseInt(process.env.EXPIRY_SEC || '300', 10),
-
-  /** How long to wait between scans when no signal found (ms) */
-  scanIntervalMs: parseInt(process.env.SCAN_INTERVAL_MS || '60000', 10),
-  /** Cooldown after a session completes before scanning again (ms) */
-  cooldownMs: parseInt(process.env.COOLDOWN_MS || '120000', 10),
-
-  /** Trade settings (demo by default) */
-  balanceType: (process.env.BALANCE_TYPE || 'demo') as 'demo' | 'live',
-  baseAmount: parseFloat(process.env.BASE_AMOUNT || '1'),
-
-  /** Martingale — 3 levels: initial, recovery 1, recovery 2 */
-  martingaleMultipliers: [1, 2.5, 6],
 
   /** Pairs to scan */
   watchedPairs: (process.env.WATCHED_PAIRS || 'EURUSD-OTC,GBPUSD-OTC,EURJPY-OTC')

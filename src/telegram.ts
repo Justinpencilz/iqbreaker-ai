@@ -9,11 +9,9 @@ export interface TradeSession {
   levelTimes: Date[];
 }
 
-export interface TradeResultReport {
+export interface LevelResult {
   level: number;
-  amount: number;
-  status: 'WIN' | 'LOSS' | 'TIE' | 'ERROR';
-  pnl: number;
+  status: 'WIN' | 'LOSS' | 'ERROR';
 }
 
 let bot: Telegraf | null = null;
@@ -22,7 +20,7 @@ export function initTelegram(): void {
   bot = new Telegraf(CONFIG.botToken);
 }
 
-/** Format a Date to "hh:mm pm WAT" */
+/** Format a Date to "hh:mm am/pm WAT" */
 function formatTime(d: Date): string {
   const local = new Date(d.getTime() + CONFIG.timezoneOffset * 60 * 60 * 1000);
   const hours = local.getUTCHours();
@@ -67,41 +65,37 @@ export async function sendSignal(session: TradeSession): Promise<boolean> {
   }
 }
 
-/** Send a trade result update */
+/** Send a level result — WIN/LOSS only, no amounts */
 export async function sendResult(
   pair: string,
   level: number,
-  status: 'WIN' | 'LOSS' | 'TIE' | 'ERROR',
+  status: 'WIN' | 'LOSS' | 'ERROR',
   direction: string,
-  pnl: number,
 ): Promise<void> {
   if (!bot) return;
-  const emoji = status === 'WIN' ? '✅' : status === 'LOSS' ? '❌' : status === 'TIE' ? '➖' : '⚠️';
+  const emoji = status === 'WIN' ? '✅' : status === 'LOSS' ? '❌' : '⚠️';
+  const line = `${emoji} Level ${level} — ${pair} ${direction} — ${status}`;
   try {
-    await bot.telegram.sendMessage(
-      CONFIG.channelId,
-      `${emoji} L${level} — ${pair} ${direction}\n${status} | PnL: $${pnl.toFixed(2)}`,
-    );
+    await bot.telegram.sendMessage(CONFIG.channelId, line);
   } catch { /* silent */ }
 }
 
-/** Send final session summary */
+/** Send final session summary — no PnL */
 export async function sendSummary(
   pair: string,
   direction: string,
-  results: { level: number; status: string; amount: number; pnl: number }[],
+  results: LevelResult[],
 ): Promise<void> {
   if (!bot) return;
+
   const wins = results.filter(r => r.status === 'WIN').length;
   const losses = results.filter(r => r.status === 'LOSS').length;
-  const totalPnl = results.reduce((s, r) => s + r.pnl, 0);
-  const outcome = totalPnl > 0 ? '✅ PROFIT' : totalPnl < 0 ? '❌ LOSS' : '➖ BREAK EVEN';
+  const outcome = wins > 0 ? '✅ PROFIT' : '❌ LOSS';
 
   const lines = [
     `📊 ${pair} ${direction} — SESSION RESULT`,
     '',
     `Wins: ${wins} | Losses: ${losses}`,
-    `Total PnL: $${totalPnl.toFixed(2)}`,
     '',
     outcome,
   ];

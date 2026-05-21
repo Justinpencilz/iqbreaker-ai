@@ -4,10 +4,8 @@ import { createSdk, getCandles, resolveActive } from './sdk.js';
 import { analyze } from './analysis.js';
 import {
   initTelegram, sendSignal, sendResult, sendSummary, sendLog,
-  type TradeSession,
+  type TradeSession, type LevelResult,
 } from './telegram.js';
-import { executeTrade } from './trade.js';
-import { saveSession, clearSession, loadState, clearState } from './state.js';
 
 let running = true;
 process.on('SIGINT', () => { running = false; });
@@ -27,100 +25,156 @@ function addMinutes(d: Date, m: number): Date {
   return new Date(d.getTime() + m * 60_000);
 }
 
-// ---- Scan a single pair for a signal ----
+// ---- Scan all pairs, return highest-confidence signal ----
 
-async function scanPair(pair: string): Promise<TradeSession | null> {
+async function scanBestSignal(): Promise<TradeSession | null> {
   let sdk;
   try {
     sdk = await createSdk();
   } catch (err) {
-    console.error(`[${pair}] SDK connect failed:`, err);
+    console.error('[scan] SDK connect failed:', err);
     return null;
   }
 
   try {
-    const active = await resolveActive(sdk, pair);
-    if (!active) {
-      console.warn(`[${pair}] Unknown pair`);
-      return null;
+    let best: { session: TradeSession; confidence: number } | null = null;
+
+    for (const pair of CONFIG.watchedPairs) {
+      const active = await resolveActive(sdk, pair);
+      if (!active) {
+        console.warn(`[scan] Unknown pair: ${pair}`);
+        continue;
+      }
+
+      const candles = await getCandles(sdk, active.id, CONFIG.candleTimeframeSec, CONFIG.candleCount);
+      if (candles.length < 30) continue;
+
+      const result = analyze(candles);
+      if (!result || result.confidence < CONFIG.minConfidence) {
+        console.log(`[scan] ${pair}: no signal (${result ? result.confidence + '%' : 'null'})`);
+        continue;
+      }
+
+      console.log(`[scan] ${pair}: ${result.direction} @ ${result.confidence}%`);
+
+      if (!best || result.confidence > best.confidence) {
+        const now = new Date();
+        const entryTime = addMinutes(now, CONFIG.prepMinutes);
+        const expMin = CONFIG.expirySec / 60;
+        const levelTimes = [
+          addMinutes(entryTime, expMin),
+          addMinutes(entryTime, 2 * expMin),
+          addMinutes(entryTime, 3 * expMin),
+        ];
+        best = {
+          confidence: result.confidence,
+          session: {
+            pair,
+            direction: result.direction,
+            confidence: result.confidence,
+            entryTime,
+            levelTimes,
+          },
+        };
+      }
     }
 
-    const candles = await getCandles(sdk, active.id, CONFIG.candleTimeframeSec, CONFIG.candleCount);
-    if (candles.length < 30) return null;
-
-    const result = analyze(candles);
-    if (!result || result.confidence < CONFIG.minConfidence) {
-      console.log(`[${pair}] No signal — ${result ? result.confidence + '%' : 'insufficient data'}`);
-      return null;
+    if (best) {
+      console.log(`[scan] Best signal: ${best.session.pair} ${best.session.direction} @ ${best.session.confidence}%`);
+    } else {
+      console.log('[scan] No signals this window');
     }
 
-    const now = new Date();
-    const entryTime = addMinutes(now, CONFIG.prepMinutes);
-    const expMin = CONFIG.expirySec / 60;
-
-    // Three martingale level times shown in Telegram:
-    //   levelTimes[0] = entry + 5min  → Martingale Level 1 fire time
-    //   levelTimes[1] = entry + 10min → Martingale Level 2 fire time
-    //   levelTimes[2] = entry + 15min → Martingale Level 3 fire time (display only)
-    const levelTimes = [
-      addMinutes(entryTime, expMin),
-      addMinutes(entryTime, 2 * expMin),
-      addMinutes(entryTime, 3 * expMin),
-    ];
-
-    console.log(`[${pair}] SIGNAL: ${result.direction} @ ${result.confidence}% — entry in ${CONFIG.prepMinutes}m`);
-    return {
-      pair,
-      direction: result.direction,
-      confidence: result.confidence,
-      entryTime,
-      levelTimes,
-    };
+    return best?.session ?? null;
   } finally {
     if (sdk) await sdk.shutdown();
   }
 }
 
-// ---- Execute a full trade session for a pair ----
+// ---- Fetch latest price for a pair (close of most recent complete candle) ----
 
-async function runSession(session: TradeSession): Promise<void> {
-  const { pair, direction } = session;
-  const results: { level: number; status: string; amount: number; pnl: number }[] = [];
-
-  // Three explicit trade steps — no index arithmetic, no ambiguity:
-  //   Step 1: Initial trade at entryTime                ($1 × 1.0)
-  //   Step 2: Martingale L1 at levelTimes[0] = +5min   ($1 × 2.5) — only if Step 1 lost
-  //   Step 3: Martingale L2 at levelTimes[1] = +10min  ($1 × 6.0) — only if Step 2 lost
-  const steps: { level: number; amount: number; waitUntil: Date }[] = [
-    { level: 1, amount: CONFIG.baseAmount * CONFIG.martingaleMultipliers[0], waitUntil: session.entryTime },
-    { level: 2, amount: CONFIG.baseAmount * CONFIG.martingaleMultipliers[1], waitUntil: session.levelTimes[0] },
-    { level: 3, amount: CONFIG.baseAmount * CONFIG.martingaleMultipliers[2], waitUntil: session.levelTimes[1] },
-  ];
-
-  saveSession(pair);
-
-  for (const step of steps) {
-    if (!running) break;
-
-    const waitMs = msUntil(step.waitUntil);
-    if (waitMs > 0) {
-      console.log(`[${pair}] L${step.level} in ${Math.round(waitMs / 1000)}s ($${step.amount})`);
-      await sleep(waitMs);
-    }
-    if (!running) break;
-
-    console.log(`[${pair}] Executing L${step.level}: ${direction} $${step.amount}`);
-    const tradeResult = await executeTrade(pair, direction, step.amount, CONFIG.expirySec);
-
-    results.push({ level: step.level, status: tradeResult.status, amount: step.amount, pnl: tradeResult.pnl });
-    await sendResult(pair, step.level, tradeResult.status, direction.toUpperCase(), tradeResult.pnl);
-
-    console.log(`[${pair}] L${step.level}: ${tradeResult.status} PnL=$${tradeResult.pnl.toFixed(2)}`);
-
-    if (tradeResult.status !== 'LOSS') break;
+async function fetchPrice(pair: string): Promise<number | null> {
+  let sdk;
+  try {
+    sdk = await createSdk();
+  } catch {
+    return null;
   }
 
-  clearSession(pair);
+  try {
+    const active = await resolveActive(sdk, pair);
+    if (!active) return null;
+
+    const candles = await getCandles(sdk, active.id, 60, 2);
+    if (candles.length === 0) return null;
+
+    return candles[candles.length - 1].close;
+  } catch {
+    return null;
+  } finally {
+    if (sdk) await sdk.shutdown();
+  }
+}
+
+// ---- Monitor one level: entry price at entryTime, exit price at expiryTime ----
+
+async function monitorLevel(
+  pair: string,
+  direction: 'call' | 'put',
+  entryTime: Date,
+  expiryTime: Date,
+): Promise<'WIN' | 'LOSS' | 'ERROR'> {
+  await sleep(msUntil(entryTime));
+
+  const entryPrice = await fetchPrice(pair);
+  if (entryPrice === null) {
+    console.error(`[${pair}] Failed to fetch entry price`);
+    return 'ERROR';
+  }
+  console.log(`[${pair}] Entry price: ${entryPrice}`);
+
+  await sleep(msUntil(expiryTime));
+
+  const exitPrice = await fetchPrice(pair);
+  if (exitPrice === null) {
+    console.error(`[${pair}] Failed to fetch exit price`);
+    return 'ERROR';
+  }
+
+  const won = direction === 'call' ? exitPrice > entryPrice : exitPrice < entryPrice;
+  console.log(`[${pair}] Exit price: ${exitPrice} → ${won ? 'WIN' : 'LOSS'}`);
+  return won ? 'WIN' : 'LOSS';
+}
+
+// ---- Monitor a full session: up to 3 levels ----
+//
+// Each level uses the previous level's expiry time as its own entry time:
+//   L1: entry = session.entryTime,   expiry = levelTimes[0]
+//   L2: entry = levelTimes[0],       expiry = levelTimes[1]   (only if L1 lost)
+//   L3: entry = levelTimes[1],       expiry = levelTimes[2]   (only if L2 lost)
+
+async function runMonitorSession(session: TradeSession): Promise<void> {
+  const { pair, direction } = session;
+  const results: LevelResult[] = [];
+
+  const levels = [
+    { level: 1, entryTime: session.entryTime,     expiryTime: session.levelTimes[0] },
+    { level: 2, entryTime: session.levelTimes[0], expiryTime: session.levelTimes[1] },
+    { level: 3, entryTime: session.levelTimes[1], expiryTime: session.levelTimes[2] },
+  ];
+
+  for (const lvl of levels) {
+    if (!running) break;
+
+    const status = await monitorLevel(pair, direction, lvl.entryTime, lvl.expiryTime);
+    results.push({ level: lvl.level, status });
+
+    await sendResult(pair, lvl.level, status, direction.toUpperCase());
+    console.log(`[${pair}] L${lvl.level}: ${status}`);
+
+    if (status !== 'LOSS') break;
+  }
+
   await sendSummary(pair, direction.toUpperCase(), results);
 
   const wins = results.filter(r => r.status === 'WIN').length;
@@ -128,34 +182,10 @@ async function runSession(session: TradeSession): Promise<void> {
   console.log(`[${pair}] Session done — ${wins}W / ${losses}L`);
 }
 
-// ---- Per-pair independent loop ----
-
-async function runPair(pair: string): Promise<void> {
-  while (running) {
-    const session = await scanPair(pair);
-
-    if (!session) {
-      if (running) await sleep(CONFIG.scanIntervalMs);
-      continue;
-    }
-
-    const sent = await sendSignal(session);
-    if (!sent) {
-      console.error(`[${pair}] Failed to send signal to channel`);
-      if (running) await sleep(CONFIG.scanIntervalMs);
-      continue;
-    }
-
-    await runSession(session);
-
-    if (running) {
-      console.log(`[${pair}] Cooling down ${CONFIG.cooldownMs / 1000}s before next scan`);
-      await sleep(CONFIG.cooldownMs);
-    }
-  }
-}
-
-// ---- Main ----
+// ---- Main gate loop ----
+//
+// Every gateWindowMs: scan all 7 pairs → pick highest confidence → send signal.
+// Monitoring runs in background so the gate never waits for a session to finish.
 
 async function main(): Promise<void> {
   if (!CONFIG.ssid || !CONFIG.botToken || !CONFIG.channelId) {
@@ -164,30 +194,36 @@ async function main(): Promise<void> {
   }
 
   initTelegram();
+  await sendLog('🟢 VELTRIX v3 started — signal-only monitoring');
 
-  // Crash recovery: warn channel if sessions were interrupted
-  const stale = loadState();
-  if (stale.length > 0) {
-    const pairList = stale.map(s => s.pair).join(', ');
-    await sendLog(`⚠️ Restarted mid-session — lost pending trades: ${pairList}`);
-    clearState();
-  }
-
-  await sendLog('🟢 VELTRIX started — all pairs active');
-
-  console.log('🚀 VELTRIX — concurrent per-pair trading');
+  console.log('🚀 VELTRIX v3 — signal-only mode');
   console.log(`   Pairs (${CONFIG.watchedPairs.length}): ${CONFIG.watchedPairs.join(', ')}`);
-  console.log(`   Scan interval: ${CONFIG.scanIntervalMs / 1000}s | Min confidence: ${CONFIG.minConfidence}%`);
-  console.log(`   Prep: ${CONFIG.prepMinutes}min | Expiry: ${CONFIG.expirySec / 60}min | Cooldown: ${CONFIG.cooldownMs / 1000}s`);
-  console.log(`   Balance: ${CONFIG.balanceType} | Base: $${CONFIG.baseAmount} | Martingale: ${CONFIG.martingaleMultipliers.join('x / ')}x`);
+  console.log(`   Gate window: ${CONFIG.gateWindowMs / 60000}min | Min confidence: ${CONFIG.minConfidence}%`);
+  console.log(`   Prep: ${CONFIG.prepMinutes}min | Expiry: ${CONFIG.expirySec / 60}min`);
 
-  // Stagger pair starts to avoid simultaneous SDK connection storms
-  await Promise.all(
-    CONFIG.watchedPairs.map(async (pair, i) => {
-      if (i > 0) await sleep(i * 8_000); // 8s stagger between each pair
-      return runPair(pair);
-    }),
-  );
+  while (running) {
+    const windowStart = Date.now();
+
+    const signal = await scanBestSignal();
+
+    if (signal) {
+      const sent = await sendSignal(signal);
+      if (sent) {
+        // Fire-and-forget: monitoring runs in background while gate resets
+        runMonitorSession(signal).catch(err =>
+          console.error(`[${signal.pair}] Monitor error:`, err)
+        );
+      }
+    }
+
+    // Wait out the remainder of the gate window before next scan
+    if (running) {
+      const elapsed = Date.now() - windowStart;
+      const remaining = Math.max(0, CONFIG.gateWindowMs - elapsed);
+      console.log(`[gate] Next scan in ${Math.round(remaining / 1000)}s`);
+      await sleep(remaining);
+    }
+  }
 
   await sendLog('🔴 VELTRIX stopped');
   console.log('VELTRIX stopped gracefully');
