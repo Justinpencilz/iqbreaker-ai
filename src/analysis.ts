@@ -10,8 +10,6 @@ export interface AnalysisResult {
   details: string[];
 }
 
-const INDICATOR_COUNT = 3;
-
 export function analyze(candles: Candle[]): AnalysisResult | null {
   if (candles.length < 30) return null;
 
@@ -73,12 +71,14 @@ export function analyze(candles: Candle[]): AnalysisResult | null {
   // --- Tally bullish vs bearish votes ---
   const bullScore = votes.filter(v => v.includes('C+')).length;
   const bearScore = votes.filter(v => v.includes('S-')).length;
+  const totalScored = bullScore + bearScore;
 
-  if (bullScore === bearScore) return null;
+  // Need at least 2 indicators to have voted directionally
+  if (totalScored < 2 || bullScore === bearScore) return null;
 
   const direction: 'call' | 'put' = bullScore > bearScore ? 'call' : 'put';
-  // Divide by total indicator count so neutral votes reduce confidence correctly
-  const confidence = Math.round((Math.max(bullScore, bearScore) / INDICATOR_COUNT) * 100);
+  // Confidence = majority share of directional votes (neutral votes abstain)
+  const confidence = Math.round((Math.max(bullScore, bearScore) / totalScored) * 100);
 
   return { direction, confidence, details: votes };
 }

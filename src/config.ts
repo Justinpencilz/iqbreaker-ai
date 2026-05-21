@@ -16,11 +16,16 @@ export const CONFIG = {
   prepMinutes: parseInt(process.env.PREP_MINUTES || '5', 10),
   expirySec: parseInt(process.env.EXPIRY_SEC || '300', 10),
 
+  /** How long to wait between scans when no signal found (ms) */
+  scanIntervalMs: parseInt(process.env.SCAN_INTERVAL_MS || '60000', 10),
+  /** Cooldown after a session completes before scanning again (ms) */
+  cooldownMs: parseInt(process.env.COOLDOWN_MS || '120000', 10),
+
   /** Trade settings (demo by default) */
   balanceType: (process.env.BALANCE_TYPE || 'demo') as 'demo' | 'live',
   baseAmount: parseFloat(process.env.BASE_AMOUNT || '1'),
 
-  /** Martingale — 3 levels, multiplier per level */
+  /** Martingale — 3 levels: initial, recovery 1, recovery 2 */
   martingaleMultipliers: [1, 2.5, 6],
 
   /** Pairs to scan */
@@ -31,6 +36,6 @@ export const CONFIG = {
   candleCount: 35,
   candleTimeframeSec: 60,
 
-  /** WAT timezone offset (UTC+1) */
-  timezoneOffset: 1,
+  /** WAT = UTC+1; override via TIMEZONE_OFFSET in .env */
+  timezoneOffset: parseInt(process.env.TIMEZONE_OFFSET || '1', 10),
 } as const;

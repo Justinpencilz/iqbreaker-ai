@@ -6,7 +6,8 @@ import {
   initTelegram, sendSignal, sendResult, sendSummary, sendLog,
   type TradeSession,
 } from './telegram.js';
-import { executeTrade, type TradeResult } from './trade.js';
+import { executeTrade } from './trade.js';
+import { saveSession, clearSession, loadState, clearState } from './state.js';
 
 let running = true;
 process.on('SIGINT', () => { running = false; });
@@ -23,124 +24,138 @@ function msUntil(d: Date): number {
 }
 
 function addMinutes(d: Date, m: number): Date {
-  return new Date(d.getTime() + m * 60 * 1000);
+  return new Date(d.getTime() + m * 60_000);
 }
 
-// ---- Signal scanning ----
+// ---- Scan a single pair for a signal ----
 
-async function scanForSignal(): Promise<TradeSession | null> {
+async function scanPair(pair: string): Promise<TradeSession | null> {
   let sdk;
   try {
     sdk = await createSdk();
   } catch (err) {
-    console.error('[scan] SDK connection failed:', err);
+    console.error(`[${pair}] SDK connect failed:`, err);
     return null;
   }
 
   try {
-    for (const pair of CONFIG.watchedPairs) {
-      const active = await resolveActive(sdk, pair);
-      if (!active) {
-        console.warn(`[scan] Unknown pair: ${pair}`);
-        continue;
-      }
-
-      const candles = await getCandles(sdk, active.id, CONFIG.candleTimeframeSec, CONFIG.candleCount);
-      if (candles.length < 30) continue;
-
-      const result = analyze(candles);
-      if (!result || result.confidence < CONFIG.minConfidence) continue;
-
-      // Build trade session
-      const now = new Date();
-      const entryTime = addMinutes(now, CONFIG.prepMinutes);
-      const interval = CONFIG.expirySec / 60; // 5 min
-      const levelTimes = [
-        addMinutes(entryTime, interval),
-        addMinutes(entryTime, 2 * interval),
-        addMinutes(entryTime, 3 * interval),
-      ];
-
-      console.log(`[scan] SIGNAL: ${pair} ${result.direction} @ ${result.confidence}% — entry in ${CONFIG.prepMinutes}m`);
-      return {
-        pair,
-        direction: result.direction,
-        confidence: result.confidence,
-        entryTime,
-        levelTimes,
-      };
+    const active = await resolveActive(sdk, pair);
+    if (!active) {
+      console.warn(`[${pair}] Unknown pair`);
+      return null;
     }
-  } catch (err) {
-    console.error('[scan] Error:', err);
+
+    const candles = await getCandles(sdk, active.id, CONFIG.candleTimeframeSec, CONFIG.candleCount);
+    if (candles.length < 30) return null;
+
+    const result = analyze(candles);
+    if (!result || result.confidence < CONFIG.minConfidence) {
+      console.log(`[${pair}] No signal — ${result ? result.confidence + '%' : 'insufficient data'}`);
+      return null;
+    }
+
+    const now = new Date();
+    const entryTime = addMinutes(now, CONFIG.prepMinutes);
+    const expMin = CONFIG.expirySec / 60;
+
+    // Three martingale level times shown in Telegram:
+    //   levelTimes[0] = entry + 5min  → Martingale Level 1 fire time
+    //   levelTimes[1] = entry + 10min → Martingale Level 2 fire time
+    //   levelTimes[2] = entry + 15min → Martingale Level 3 fire time (display only)
+    const levelTimes = [
+      addMinutes(entryTime, expMin),
+      addMinutes(entryTime, 2 * expMin),
+      addMinutes(entryTime, 3 * expMin),
+    ];
+
+    console.log(`[${pair}] SIGNAL: ${result.direction} @ ${result.confidence}% — entry in ${CONFIG.prepMinutes}m`);
+    return {
+      pair,
+      direction: result.direction,
+      confidence: result.confidence,
+      entryTime,
+      levelTimes,
+    };
   } finally {
     if (sdk) await sdk.shutdown();
   }
-
-  return null;
 }
 
-// ---- Trade session execution ----
+// ---- Execute a full trade session for a pair ----
 
-async function runTradeSession(session: TradeSession): Promise<void> {
-  console.log(`[session] ${session.pair} ${session.direction} — waiting ${CONFIG.prepMinutes}m for entry...`);
-
-  // Wait until entry time
-  await sleep(msUntil(session.entryTime));
-  if (!running) return;
-
+async function runSession(session: TradeSession): Promise<void> {
+  const { pair, direction } = session;
   const results: { level: number; status: string; amount: number; pnl: number }[] = [];
 
-  for (let level = 0; level < 3; level++) {
+  // Three explicit trade steps — no index arithmetic, no ambiguity:
+  //   Step 1: Initial trade at entryTime                ($1 × 1.0)
+  //   Step 2: Martingale L1 at levelTimes[0] = +5min   ($1 × 2.5) — only if Step 1 lost
+  //   Step 3: Martingale L2 at levelTimes[1] = +10min  ($1 × 6.0) — only if Step 2 lost
+  const steps: { level: number; amount: number; waitUntil: Date }[] = [
+    { level: 1, amount: CONFIG.baseAmount * CONFIG.martingaleMultipliers[0], waitUntil: session.entryTime },
+    { level: 2, amount: CONFIG.baseAmount * CONFIG.martingaleMultipliers[1], waitUntil: session.levelTimes[0] },
+    { level: 3, amount: CONFIG.baseAmount * CONFIG.martingaleMultipliers[2], waitUntil: session.levelTimes[1] },
+  ];
+
+  saveSession(pair);
+
+  for (const step of steps) {
     if (!running) break;
 
-    // Wait until this level's scheduled time
-    if (level > 0) {
-      const waitMs = msUntil(session.levelTimes[level - 1]);
-      if (waitMs > 1000) {
-        console.log(`[session] Level ${level + 1} in ${Math.round(waitMs / 1000)}s`);
-        await sleep(waitMs);
-        if (!running) break;
-      }
+    const waitMs = msUntil(step.waitUntil);
+    if (waitMs > 0) {
+      console.log(`[${pair}] L${step.level} in ${Math.round(waitMs / 1000)}s ($${step.amount})`);
+      await sleep(waitMs);
     }
+    if (!running) break;
 
-    const amount = CONFIG.baseAmount * CONFIG.martingaleMultipliers[level];
-    console.log(`[session] L${level + 1}: ${session.pair} ${session.direction} $${amount}`);
+    console.log(`[${pair}] Executing L${step.level}: ${direction} $${step.amount}`);
+    const tradeResult = await executeTrade(pair, direction, step.amount, CONFIG.expirySec);
 
-    const tradeResult: TradeResult = await executeTrade(
-      session.pair,
-      session.direction,
-      amount,
-      CONFIG.expirySec,
-    );
+    results.push({ level: step.level, status: tradeResult.status, amount: step.amount, pnl: tradeResult.pnl });
+    await sendResult(pair, step.level, tradeResult.status, direction.toUpperCase(), tradeResult.pnl);
 
-    // Save & report
-    results.push({
-      level: level + 1,
-      status: tradeResult.status,
-      amount,
-      pnl: tradeResult.pnl,
-    });
+    console.log(`[${pair}] L${step.level}: ${tradeResult.status} PnL=$${tradeResult.pnl.toFixed(2)}`);
 
-    await sendResult(
-      session.pair,
-      level + 1,
-      tradeResult.status,
-      session.direction.toUpperCase(),
-      tradeResult.pnl,
-    );
-
-    console.log(`[session] L${level + 1}: ${tradeResult.status} PnL=$${tradeResult.pnl.toFixed(2)}`);
-
-    // If WIN, TIE, or ERROR, stop martingale chain
-    if (tradeResult.status === 'WIN' || tradeResult.status === 'TIE' || tradeResult.status === 'ERROR') break;
+    if (tradeResult.status !== 'LOSS') break;
   }
 
-  // Send session summary
-  await sendSummary(session.pair, session.direction.toUpperCase(), results);
-  console.log(`[session] ${session.pair} done — ${results.filter(r => r.status === 'WIN').length}W / ${results.filter(r => r.status === 'LOSS').length}L`);
+  clearSession(pair);
+  await sendSummary(pair, direction.toUpperCase(), results);
+
+  const wins = results.filter(r => r.status === 'WIN').length;
+  const losses = results.filter(r => r.status === 'LOSS').length;
+  console.log(`[${pair}] Session done — ${wins}W / ${losses}L`);
 }
 
-// ---- Main loop ----
+// ---- Per-pair independent loop ----
+
+async function runPair(pair: string): Promise<void> {
+  while (running) {
+    const session = await scanPair(pair);
+
+    if (!session) {
+      if (running) await sleep(CONFIG.scanIntervalMs);
+      continue;
+    }
+
+    const sent = await sendSignal(session);
+    if (!sent) {
+      console.error(`[${pair}] Failed to send signal to channel`);
+      if (running) await sleep(CONFIG.scanIntervalMs);
+      continue;
+    }
+
+    await runSession(session);
+
+    if (running) {
+      console.log(`[${pair}] Cooling down ${CONFIG.cooldownMs / 1000}s before next scan`);
+      await sleep(CONFIG.cooldownMs);
+    }
+  }
+}
+
+// ---- Main ----
 
 async function main(): Promise<void> {
   if (!CONFIG.ssid || !CONFIG.botToken || !CONFIG.channelId) {
@@ -149,41 +164,32 @@ async function main(): Promise<void> {
   }
 
   initTelegram();
-  await sendLog('🟢 VELTRIX bot started — tracking mode');
 
-  console.log(`🚀 VELTRIX bot`);
-  console.log(`   Pairs: ${CONFIG.watchedPairs.join(', ')}`);
-  console.log(`   Min confidence: ${CONFIG.minConfidence}%`);
-  console.log(`   Prep time: ${CONFIG.prepMinutes}min | Expiry: ${CONFIG.expirySec / 60}min`);
-  console.log(`   Balance: ${CONFIG.balanceType} | Base amount: $${CONFIG.baseAmount}`);
-  console.log(`   Martingale: ${CONFIG.martingaleMultipliers.join('x, ')}x`);
-
-  while (running) {
-    // 1. Scan for a signal
-    const signal = await scanForSignal();
-    if (!signal) {
-      // No signal — wait 60s, try again
-      if (running) await sleep(60_000);
-      continue;
-    }
-
-    // 2. Send signal to channel
-    const sent = await sendSignal(signal);
-    if (!sent) {
-      console.error('[main] Failed to send signal to channel');
-      if (running) await sleep(60_000);
-      continue;
-    }
-
-    // 3. Run the full trade session (prep → entry → martingale → results)
-    await runTradeSession(signal);
-
-    // 4. Cooldown before next scan (avoid immediate re-signal)
-    console.log('[main] Session complete. Cooling down 2min...');
-    if (running) await sleep(120_000);
+  // Crash recovery: warn channel if sessions were interrupted
+  const stale = loadState();
+  if (stale.length > 0) {
+    const pairList = stale.map(s => s.pair).join(', ');
+    await sendLog(`⚠️ Restarted mid-session — lost pending trades: ${pairList}`);
+    clearState();
   }
 
-  await sendLog('🔴 VELTRIX bot stopped');
+  await sendLog('🟢 VELTRIX started — all pairs active');
+
+  console.log('🚀 VELTRIX — concurrent per-pair trading');
+  console.log(`   Pairs (${CONFIG.watchedPairs.length}): ${CONFIG.watchedPairs.join(', ')}`);
+  console.log(`   Scan interval: ${CONFIG.scanIntervalMs / 1000}s | Min confidence: ${CONFIG.minConfidence}%`);
+  console.log(`   Prep: ${CONFIG.prepMinutes}min | Expiry: ${CONFIG.expirySec / 60}min | Cooldown: ${CONFIG.cooldownMs / 1000}s`);
+  console.log(`   Balance: ${CONFIG.balanceType} | Base: $${CONFIG.baseAmount} | Martingale: ${CONFIG.martingaleMultipliers.join('x / ')}x`);
+
+  // Stagger pair starts to avoid simultaneous SDK connection storms
+  await Promise.all(
+    CONFIG.watchedPairs.map(async (pair, i) => {
+      if (i > 0) await sleep(i * 8_000); // 8s stagger between each pair
+      return runPair(pair);
+    }),
+  );
+
+  await sendLog('🔴 VELTRIX stopped');
   console.log('VELTRIX stopped gracefully');
 }
 
