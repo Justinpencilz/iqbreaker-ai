@@ -6,11 +6,12 @@ export interface TradeSession {
   direction: 'call' | 'put';
   confidence: number;
   entryTime: Date;
-  levelTimes: Date[];
+  /** Two martingale fire times shown in the signal */
+  martingaleTimes: [Date, Date];
 }
 
 export interface LevelResult {
-  level: number;
+  name: string; // 'initial trade' | 'martingale 1' | 'martingale 2'
   status: 'WIN' | 'LOSS' | 'ERROR';
 }
 
@@ -31,17 +32,13 @@ function formatTime(d: Date): string {
   return `${h12}:${mStr} ${ampm} WAT`;
 }
 
-/** Send the initial signal to the channel */
+/** Send the initial signal */
 export async function sendSignal(session: TradeSession): Promise<boolean> {
   if (!bot) return false;
 
   const dirLabel = session.direction === 'call' ? 'BUY' : 'SELL';
   const dirEmoji = session.direction === 'call' ? '🟩' : '🟥';
   const expiryMin = CONFIG.expirySec / 60;
-  const entryStr = formatTime(session.entryTime);
-  const martingaleLines = session.levelTimes.map((t, i) =>
-    `• Level ${i + 1} → ${formatTime(t)}`
-  );
 
   const lines = [
     '🔔 NEW SIGNAL',
@@ -49,11 +46,12 @@ export async function sendSignal(session: TradeSession): Promise<boolean> {
     `🎫 ${session.pair}`,
     `⏳ ${expiryMin}m | 🎯 ${session.confidence}`,
     '',
-    `➡️ Entry: ${entryStr}`,
+    `➡️ Entry: ${formatTime(session.entryTime)}`,
     `📊 ${dirLabel} ${dirEmoji}`,
     '',
-    '↪️ Martingale:',
-    ...martingaleLines,
+    '↪️ If loss:',
+    `• Martingale 1 → ${formatTime(session.martingaleTimes[0])}`,
+    `• Martingale 2 → ${formatTime(session.martingaleTimes[1])}`,
   ];
 
   try {
@@ -65,22 +63,23 @@ export async function sendSignal(session: TradeSession): Promise<boolean> {
   }
 }
 
-/** Send a level result — WIN/LOSS only, no amounts */
+/** Send a single level result */
 export async function sendResult(
   pair: string,
-  level: number,
+  levelName: string,
   status: 'WIN' | 'LOSS' | 'ERROR',
   direction: string,
 ): Promise<void> {
   if (!bot) return;
   const emoji = status === 'WIN' ? '✅' : status === 'LOSS' ? '❌' : '⚠️';
-  const line = `${emoji} Level ${level} — ${pair} ${direction} — ${status}`;
+  const outcome = status === 'WIN' ? 'WON' : status === 'LOSS' ? 'lost' : 'ERROR';
+  const line = `${emoji} ${pair} ${direction} — ${levelName} ${outcome}`;
   try {
     await bot.telegram.sendMessage(CONFIG.channelId, line);
   } catch { /* silent */ }
 }
 
-/** Send final session summary — no PnL */
+/** Send single-line session summary */
 export async function sendSummary(
   pair: string,
   direction: string,
@@ -88,20 +87,13 @@ export async function sendSummary(
 ): Promise<void> {
   if (!bot) return;
 
-  const wins = results.filter(r => r.status === 'WIN').length;
-  const losses = results.filter(r => r.status === 'LOSS').length;
-  const outcome = wins > 0 ? '✅ PROFIT' : '❌ LOSS';
-
-  const lines = [
-    `📊 ${pair} ${direction} — SESSION RESULT`,
-    '',
-    `Wins: ${wins} | Losses: ${losses}`,
-    '',
-    outcome,
-  ];
+  const winner = results.find(r => r.status === 'WIN');
+  const line = winner
+    ? `✅ ${pair} ${direction} — WON on ${winner.name}`
+    : `❌ ${pair} ${direction} — LOST (all levels)`;
 
   try {
-    await bot.telegram.sendMessage(CONFIG.channelId, lines.join('\n'));
+    await bot.telegram.sendMessage(CONFIG.channelId, line);
   } catch { /* silent */ }
 }
 

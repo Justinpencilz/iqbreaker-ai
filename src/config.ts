@@ -20,7 +20,7 @@ export const CONFIG = {
   expirySec: parseInt(process.env.EXPIRY_SEC || '300', 10),
 
   /** Pairs to scan */
-  watchedPairs: (process.env.WATCHED_PAIRS || 'EURUSD-OTC,GBPUSD-OTC,EURJPY-OTC')
+  watchedPairs: (process.env.WATCHED_PAIRS || 'EURUSD-OTC,GBPJPY-OTC,EURJPY-OTC,USDCAD-OTC,EURGBP-OTC')
     .split(',')
     .map(s => s.trim()),
 

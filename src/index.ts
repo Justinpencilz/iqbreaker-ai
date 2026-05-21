@@ -61,26 +61,22 @@ async function scanBestSignal(): Promise<TradeSession | null> {
         const now = new Date();
         const entryTime = addMinutes(now, CONFIG.prepMinutes);
         const expMin = CONFIG.expirySec / 60;
-        const levelTimes = [
+        // Two martingale fire times shown in the signal:
+        //   martingaleTimes[0] = entry + 5min  (Martingale 1 entry, also initial trade expiry)
+        //   martingaleTimes[1] = entry + 10min (Martingale 2 entry, also Martingale 1 expiry)
+        const martingaleTimes: [Date, Date] = [
           addMinutes(entryTime, expMin),
           addMinutes(entryTime, 2 * expMin),
-          addMinutes(entryTime, 3 * expMin),
         ];
         best = {
           confidence: result.confidence,
-          session: {
-            pair,
-            direction: result.direction,
-            confidence: result.confidence,
-            entryTime,
-            levelTimes,
-          },
+          session: { pair, direction: result.direction, confidence: result.confidence, entryTime, martingaleTimes },
         };
       }
     }
 
     if (best) {
-      console.log(`[scan] Best signal: ${best.session.pair} ${best.session.direction} @ ${best.session.confidence}%`);
+      console.log(`[scan] Best: ${best.session.pair} ${best.session.direction} @ ${best.session.confidence}%`);
     } else {
       console.log('[scan] No signals this window');
     }
@@ -91,7 +87,7 @@ async function scanBestSignal(): Promise<TradeSession | null> {
   }
 }
 
-// ---- Fetch latest price for a pair (close of most recent complete candle) ----
+// ---- Fetch latest price (close of most recent 1-min candle) ----
 
 async function fetchPrice(pair: string): Promise<number | null> {
   let sdk;
@@ -104,10 +100,8 @@ async function fetchPrice(pair: string): Promise<number | null> {
   try {
     const active = await resolveActive(sdk, pair);
     if (!active) return null;
-
     const candles = await getCandles(sdk, active.id, 60, 2);
     if (candles.length === 0) return null;
-
     return candles[candles.length - 1].close;
   } catch {
     return null;
@@ -116,7 +110,7 @@ async function fetchPrice(pair: string): Promise<number | null> {
   }
 }
 
-// ---- Monitor one level: entry price at entryTime, exit price at expiryTime ----
+// ---- Monitor one level: capture entry price, wait, compare exit ----
 
 async function monitorLevel(
   pair: string,
@@ -146,31 +140,33 @@ async function monitorLevel(
   return won ? 'WIN' : 'LOSS';
 }
 
-// ---- Monitor a full session: up to 3 levels ----
+// ---- Monitor a full session: initial trade + up to 2 martingale levels ----
 //
-// Each level uses the previous level's expiry time as its own entry time:
-//   L1: entry = session.entryTime,   expiry = levelTimes[0]
-//   L2: entry = levelTimes[0],       expiry = levelTimes[1]   (only if L1 lost)
-//   L3: entry = levelTimes[1],       expiry = levelTimes[2]   (only if L2 lost)
+// Timing (all explicit, no index arithmetic):
+//   Initial trade:  entry = session.entryTime,          expiry = martingaleTimes[0]
+//   Martingale 1:   entry = martingaleTimes[0],          expiry = martingaleTimes[1]
+//   Martingale 2:   entry = martingaleTimes[1],          expiry = martingaleTimes[1] + expirySec
 
 async function runMonitorSession(session: TradeSession): Promise<void> {
   const { pair, direction } = session;
-  const results: LevelResult[] = [];
+  const mart2Expiry = addMinutes(session.martingaleTimes[1], CONFIG.expirySec / 60);
 
-  const levels = [
-    { level: 1, entryTime: session.entryTime,     expiryTime: session.levelTimes[0] },
-    { level: 2, entryTime: session.levelTimes[0], expiryTime: session.levelTimes[1] },
-    { level: 3, entryTime: session.levelTimes[1], expiryTime: session.levelTimes[2] },
+  const levels: { name: string; entryTime: Date; expiryTime: Date }[] = [
+    { name: 'initial trade', entryTime: session.entryTime,            expiryTime: session.martingaleTimes[0] },
+    { name: 'martingale 1',  entryTime: session.martingaleTimes[0],   expiryTime: session.martingaleTimes[1] },
+    { name: 'martingale 2',  entryTime: session.martingaleTimes[1],   expiryTime: mart2Expiry },
   ];
+
+  const results: LevelResult[] = [];
 
   for (const lvl of levels) {
     if (!running) break;
 
     const status = await monitorLevel(pair, direction, lvl.entryTime, lvl.expiryTime);
-    results.push({ level: lvl.level, status });
+    results.push({ name: lvl.name, status });
 
-    await sendResult(pair, lvl.level, status, direction.toUpperCase());
-    console.log(`[${pair}] L${lvl.level}: ${status}`);
+    await sendResult(pair, lvl.name, status, direction.toUpperCase());
+    console.log(`[${pair}] ${lvl.name}: ${status}`);
 
     if (status !== 'LOSS') break;
   }
@@ -184,8 +180,8 @@ async function runMonitorSession(session: TradeSession): Promise<void> {
 
 // ---- Main gate loop ----
 //
-// Every gateWindowMs: scan all 7 pairs → pick highest confidence → send signal.
-// Monitoring runs in background so the gate never waits for a session to finish.
+// Every gateWindowMs: scan all 5 pairs → pick highest confidence → send signal.
+// Monitoring runs fire-and-forget so the gate resets without waiting.
 
 async function main(): Promise<void> {
   if (!CONFIG.ssid || !CONFIG.botToken || !CONFIG.channelId) {
@@ -194,11 +190,11 @@ async function main(): Promise<void> {
   }
 
   initTelegram();
-  await sendLog('🟢 VELTRIX v3 started — signal-only monitoring');
+  await sendLog('🟢 VELTRIX v3.1 started');
 
-  console.log('🚀 VELTRIX v3 — signal-only mode');
+  console.log('🚀 VELTRIX v3.1 — signal-only monitoring');
   console.log(`   Pairs (${CONFIG.watchedPairs.length}): ${CONFIG.watchedPairs.join(', ')}`);
-  console.log(`   Gate window: ${CONFIG.gateWindowMs / 60000}min | Min confidence: ${CONFIG.minConfidence}%`);
+  console.log(`   Gate: ${CONFIG.gateWindowMs / 60000}min | Min confidence: ${CONFIG.minConfidence}%`);
   console.log(`   Prep: ${CONFIG.prepMinutes}min | Expiry: ${CONFIG.expirySec / 60}min`);
 
   while (running) {
@@ -209,14 +205,12 @@ async function main(): Promise<void> {
     if (signal) {
       const sent = await sendSignal(signal);
       if (sent) {
-        // Fire-and-forget: monitoring runs in background while gate resets
         runMonitorSession(signal).catch(err =>
           console.error(`[${signal.pair}] Monitor error:`, err)
         );
       }
     }
 
-    // Wait out the remainder of the gate window before next scan
     if (running) {
       const elapsed = Date.now() - windowStart;
       const remaining = Math.max(0, CONFIG.gateWindowMs - elapsed);
