@@ -1,0 +1,30 @@
+[
+  {
+    "pair": "EURUSD-OTC",
+    "startedAt": "2026-05-21T07:10:51.350Z"
+  },
+  {
+    "pair": "GBPUSD-OTC",
+    "startedAt": "2026-05-21T07:17:10.802Z"
+  },
+  {
+    "pair": "AUDUSD-OTC",
+    "startedAt": "2026-05-21T07:17:30.917Z"
+  },
+  {
+    "pair": "GBPJPY-OTC",
+    "startedAt": "2026-05-21T07:19:17.057Z"
+  },
+  {
+    "pair": "USDCAD-OTC",
+    "startedAt": "2026-05-21T07:20:22.160Z"
+  },
+  {
+    "pair": "EURJPY-OTC",
+    "startedAt": "2026-05-21T07:23:07.867Z"
+  },
+  {
+    "pair": "EURGBP-OTC",
+    "startedAt": "2026-05-21T07:25:43.906Z"
+  }
+]
