@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import { CONFIG } from './config.js';
 import { createSdk, getCandles, resolveActive } from './sdk.js';
-import { analyze, type AnalysisResult } from './analysis.js';
+import { analyze } from './analysis.js';
 import {
   initTelegram, sendSignal, sendResult, sendSummary, sendLog,
   type TradeSession,
@@ -38,8 +38,6 @@ async function scanForSignal(): Promise<TradeSession | null> {
   }
 
   try {
-    let best: { pair: string; result: AnalysisResult } | null = null;
-
     for (const pair of CONFIG.watchedPairs) {
       const active = await resolveActive(sdk, pair);
       if (!active) {
@@ -53,26 +51,25 @@ async function scanForSignal(): Promise<TradeSession | null> {
       const result = analyze(candles);
       if (!result || result.confidence < CONFIG.minConfidence) continue;
 
-      console.log(`[scan] ${pair}: ${result.direction} @ ${result.confidence}%`);
-      if (!best || result.confidence > best.result.confidence) {
-        best = { pair, result };
-      }
+      // Build trade session
+      const now = new Date();
+      const entryTime = addMinutes(now, CONFIG.prepMinutes);
+      const interval = CONFIG.expirySec / 60; // 5 min
+      const levelTimes = [
+        addMinutes(entryTime, interval),
+        addMinutes(entryTime, 2 * interval),
+        addMinutes(entryTime, 3 * interval),
+      ];
+
+      console.log(`[scan] SIGNAL: ${pair} ${result.direction} @ ${result.confidence}% — entry in ${CONFIG.prepMinutes}m`);
+      return {
+        pair,
+        direction: result.direction,
+        confidence: result.confidence,
+        entryTime,
+        levelTimes,
+      };
     }
-
-    if (!best) return null;
-
-    const { pair, result } = best;
-    const now = new Date();
-    const entryTime = addMinutes(now, CONFIG.prepMinutes);
-    const interval = CONFIG.expirySec / 60;
-    const levelTimes = [
-      addMinutes(entryTime, interval),
-      addMinutes(entryTime, 2 * interval),
-      addMinutes(entryTime, 3 * interval),
-    ];
-
-    console.log(`[scan] BEST SIGNAL: ${pair} ${result.direction} @ ${result.confidence}%`);
-    return { pair, direction: result.direction, confidence: result.confidence, entryTime, levelTimes };
   } catch (err) {
     console.error('[scan] Error:', err);
   } finally {
