@@ -6,13 +6,7 @@ export interface TradeSession {
   direction: 'call' | 'put';
   confidence: number;
   entryTime: Date;
-  /** Two martingale fire times shown in the signal */
   martingaleTimes: [Date, Date];
-}
-
-export interface LevelResult {
-  name: string; // 'initial trade' | 'martingale 1' | 'martingale 2'
-  status: 'WIN' | 'LOSS' | 'ERROR';
 }
 
 let bot: Telegraf | null = null;
@@ -21,7 +15,6 @@ export function initTelegram(): void {
   bot = new Telegraf(CONFIG.botToken);
 }
 
-/** Format a Date to "hh:mm am/pm WAT" */
 function formatTime(d: Date): string {
   const local = new Date(d.getTime() + CONFIG.timezoneOffset * 60 * 60 * 1000);
   const hours = local.getUTCHours();
@@ -32,11 +25,10 @@ function formatTime(d: Date): string {
   return `${h12}:${mStr} ${ampm} WAT`;
 }
 
-/** Send the initial signal */
 export async function sendSignal(session: TradeSession): Promise<boolean> {
   if (!bot) return false;
 
-  const dirLabel = session.direction === 'call' ? 'BUY' : 'SELL';
+  const dirLabel = session.direction === 'call' ? 'CALL' : 'PUT';
   const dirEmoji = session.direction === 'call' ? '🟩' : '🟥';
   const expiryMin = CONFIG.expirySec / 60;
 
@@ -63,34 +55,27 @@ export async function sendSignal(session: TradeSession): Promise<boolean> {
   }
 }
 
-/** Send a single level result */
-export async function sendResult(
-  pair: string,
-  levelName: string,
-  status: 'WIN' | 'LOSS' | 'ERROR',
-  direction: string,
-): Promise<void> {
-  if (!bot) return;
-  const emoji = status === 'WIN' ? '✅' : status === 'LOSS' ? '❌' : '⚠️';
-  const outcome = status === 'WIN' ? 'WON' : status === 'LOSS' ? 'lost' : 'ERROR';
-  const line = `${emoji} ${pair} ${direction} — ${levelName} ${outcome}`;
-  try {
-    await bot.telegram.sendMessage(CONFIG.channelId, line);
-  } catch { /* silent */ }
-}
-
-/** Send single-line session summary */
+/**
+ * Single final result message — never called mid-session.
+ * winnerName: 'initial trade' | 'martingale 1' | 'martingale 2' | null (all lost)
+ * levelsPlayed: total levels monitored (for the LOST line)
+ */
 export async function sendSummary(
   pair: string,
   direction: string,
-  results: LevelResult[],
+  winnerName: string | null,
+  levelsPlayed: number,
 ): Promise<void> {
   if (!bot) return;
 
-  const winner = results.find(r => r.status === 'WIN');
-  const line = winner
-    ? `✅ ${pair} ${direction} — WON on ${winner.name}`
-    : `❌ ${pair} ${direction} — LOST (all levels)`;
+  let line: string;
+  if (winnerName === null) {
+    line = `❌ ${pair} ${direction} — LOST (${levelsPlayed} levels)`;
+  } else if (winnerName === 'initial trade') {
+    line = `✅ ${pair} ${direction} — WON`;
+  } else {
+    line = `✅ ${pair} ${direction} — Won on ${winnerName}`;
+  }
 
   try {
     await bot.telegram.sendMessage(CONFIG.channelId, line);

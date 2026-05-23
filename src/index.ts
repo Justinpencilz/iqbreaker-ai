@@ -3,8 +3,8 @@ import { CONFIG } from './config.js';
 import { createSdk, getCandles, resolveActive } from './sdk.js';
 import { analyze } from './analysis.js';
 import {
-  initTelegram, sendSignal, sendResult, sendSummary, sendLog,
-  type TradeSession, type LevelResult,
+  initTelegram, sendSignal, sendSummary, sendLog,
+  type TradeSession,
 } from './telegram.js';
 
 let running = true;
@@ -152,30 +152,29 @@ async function runMonitorSession(session: TradeSession): Promise<void> {
   const mart2Expiry = addMinutes(session.martingaleTimes[1], CONFIG.expirySec / 60);
 
   const levels: { name: string; entryTime: Date; expiryTime: Date }[] = [
-    { name: 'initial trade', entryTime: session.entryTime,            expiryTime: session.martingaleTimes[0] },
-    { name: 'martingale 1',  entryTime: session.martingaleTimes[0],   expiryTime: session.martingaleTimes[1] },
-    { name: 'martingale 2',  entryTime: session.martingaleTimes[1],   expiryTime: mart2Expiry },
+    { name: 'initial trade', entryTime: session.entryTime,          expiryTime: session.martingaleTimes[0] },
+    { name: 'martingale 1',  entryTime: session.martingaleTimes[0], expiryTime: session.martingaleTimes[1] },
+    { name: 'martingale 2',  entryTime: session.martingaleTimes[1], expiryTime: mart2Expiry },
   ];
 
-  const results: LevelResult[] = [];
+  let winnerName: string | null = null;
+  let levelsPlayed = 0;
 
   for (const lvl of levels) {
     if (!running) break;
+    levelsPlayed++;
 
     const status = await monitorLevel(pair, direction, lvl.entryTime, lvl.expiryTime);
-    results.push({ name: lvl.name, status });
-
-    await sendResult(pair, lvl.name, status, direction.toUpperCase());
     console.log(`[${pair}] ${lvl.name}: ${status}`);
 
-    if (status !== 'LOSS') break;
+    if (status !== 'LOSS') {
+      if (status === 'WIN') winnerName = lvl.name;
+      break;
+    }
   }
 
-  await sendSummary(pair, direction.toUpperCase(), results);
-
-  const wins = results.filter(r => r.status === 'WIN').length;
-  const losses = results.filter(r => r.status === 'LOSS').length;
-  console.log(`[${pair}] Session done — ${wins}W / ${losses}L`);
+  await sendSummary(pair, direction.toUpperCase(), winnerName, levelsPlayed);
+  console.log(`[${pair}] Session done — ${winnerName ? 'WON on ' + winnerName : 'LOST (' + levelsPlayed + ' levels)'}`);
 }
 
 // ---- Main gate loop ----
