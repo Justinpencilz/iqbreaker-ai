@@ -1,5 +1,5 @@
 import { Telegraf } from 'telegraf';
-import { CONFIG } from './config.js';
+import { CONFIG, type SessionConfig } from './config.js';
 
 export interface TradeSession {
   pair: string;
@@ -25,18 +25,18 @@ function formatTime(d: Date): string {
   return `${h12}:${mStr} ${ampm} WAT`;
 }
 
-export async function sendSignal(session: TradeSession): Promise<boolean> {
+export async function sendSignal(session: TradeSession, sessionCfg: SessionConfig): Promise<boolean> {
   if (!bot) return false;
 
-  const dirLabel = session.direction === 'call' ? 'CALL' : 'PUT';
+  const dirLabel = session.direction === 'call' ? 'BUY' : 'SELL';
   const dirEmoji = session.direction === 'call' ? '🟩' : '🟥';
-  const expiryMin = CONFIG.expirySec / 60;
+  const expiryMin = sessionCfg.expirySec / 60;
 
   const lines = [
     '🔔 NEW SIGNAL',
     '',
     `🎫 ${session.pair}`,
-    `⏳ ${expiryMin}m | 🎯 ${session.confidence}`,
+    `⏳ ${expiryMin}m ${sessionCfg.name} | 🎯 ${session.confidence}`,
     '',
     `➡️ Entry: ${formatTime(session.entryTime)}`,
     `📊 ${dirLabel} ${dirEmoji}`,
@@ -55,11 +55,6 @@ export async function sendSignal(session: TradeSession): Promise<boolean> {
   }
 }
 
-/**
- * Single final result message — never called mid-session.
- * winnerName: 'initial trade' | 'martingale 1' | 'martingale 2' | null (all lost)
- * levelsPlayed: total levels monitored (for the LOST line)
- */
 export async function sendSummary(
   pair: string,
   direction: string,
@@ -68,14 +63,11 @@ export async function sendSummary(
 ): Promise<void> {
   if (!bot) return;
 
-  let line: string;
-  if (winnerName === null) {
-    line = `❌ ${pair} ${direction} — LOST (${levelsPlayed} levels)`;
-  } else if (winnerName === 'initial trade') {
-    line = `✅ ${pair} ${direction} — WON`;
-  } else {
-    line = `✅ ${pair} ${direction} — Won on ${winnerName}`;
-  }
+  const line = winnerName === null
+    ? `❌ ${pair} ${direction} — LOST (${levelsPlayed} levels)`
+    : winnerName === 'initial trade'
+      ? `✅ ${pair} ${direction} — WON`
+      : `✅ ${pair} ${direction} — Won on ${winnerName}`;
 
   try {
     await bot.telegram.sendMessage(CONFIG.channelId, line);
