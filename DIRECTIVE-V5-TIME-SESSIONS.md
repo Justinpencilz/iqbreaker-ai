@@ -15,7 +15,7 @@ Check out master, merge latest master into your working branch, then implement.
 | Session     | Hours (WAT) | Trade expiry | Candle timeframe | Gate interval |
 |-------------|-------------|--------------|-----------------|---------------|
 | 🌅 Morning  | 06:00–11:00 | 300s (5 min) | 300s (5m)       | 300s          |
-| ☀️ Afternoon| 13:00–17:00 | 180s (3 min) | 180s (3m)       | 180s          |
+| ☀️ Afternoon| 13:00–17:00 | 180s (3 min) | 120s (2m) ⚡️    | 180s          |
 | 🌙 Evening  | 19:00–23:00 | 60s  (1 min) | 60s  (1m)       | 60s           |
 
 Outside these hours → no scanning. Sleep until next session start.

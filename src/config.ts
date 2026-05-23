@@ -11,7 +11,7 @@ export interface SessionConfig {
 
 export const SESSIONS: SessionConfig[] = [
   { name: 'morning',   startHour: 6,  endHour: 11, expirySec: 300, candleTimeframeSec: 300, candleCount: 35 },
-  { name: 'afternoon', startHour: 13, endHour: 17, expirySec: 180, candleTimeframeSec: 180, candleCount: 35 },
+  { name: 'afternoon', startHour: 13, endHour: 17, expirySec: 180, candleTimeframeSec: 120, candleCount: 35 },
   { name: 'evening',   startHour: 19, endHour: 23, expirySec: 60,  candleTimeframeSec: 60,  candleCount: 35 },
 ];
 
