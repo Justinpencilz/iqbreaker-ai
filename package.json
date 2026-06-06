@@ -1,7 +1,7 @@
 {
-  "name": "iqbot-v4",
+  "name": "iqbreaker-ai",
   "version": "1.0.0",
-  "description": "VELTRIX — IQ Option signal bot",
+  "description": "IQBreaker AI — 4-indicator consensus IQ Option auto-trading bot",
   "type": "module",
   "scripts": {
     "start": "tsx src/index.ts",

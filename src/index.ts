@@ -1,15 +1,42 @@
+// IQBreaker AI — Main Loop
+// ===========================
+// 24/7 scan cycle on EURUSD-OTC, every 3 minutes
+// Auto-trade with fixed fractional sizing + optional Smart Recovery
+
 import 'dotenv/config';
-import { CONFIG, SESSIONS, type SessionConfig } from './config.js';
-import { createSdk, getCandles, resolveActive } from './sdk.js';
+import { CONFIG } from './config.js';
+import { createSdk, getCandles, resolveActive, resolveActiveForTrade } from './sdk.js';
 import { analyze } from './analysis.js';
+import { runTradeSession } from './trade.js';
 import {
-  initTelegram, sendSignal, sendSummary, sendLog,
-  type TradeSession,
+  initTelegram,
+  sendSignal,
+  sendTradeResult,
+  sendLog,
+  sendDailySummary,
+  type TradeSignal,
+  type SessionStats,
 } from './telegram.js';
 
 let running = true;
 process.on('SIGINT', () => { running = false; });
 process.on('SIGTERM', () => { running = false; });
+
+// Stats tracking for daily summary
+const stats: SessionStats = {
+  totalSignals: 0,
+  won: 0,
+  lost: 0,
+  errors: 0,
+  profit: 0,
+  bestConfidence: 0,
+  worstConfidence: 100,
+  pair: CONFIG.pair,
+  smartRecoveryUsed: 0,
+  smartRecoveryHelped: 0,
+};
+
+let lastSummaryDate = new Date().getDate();
 
 // ---- Helpers ----
 
@@ -21,39 +48,9 @@ function msUntil(d: Date): number {
   return Math.max(0, d.getTime() - Date.now());
 }
 
-function addSeconds(d: Date, s: number): Date {
-  return new Date(d.getTime() + s * 1000);
-}
+// ---- Scan for signal ----
 
-function addMinutes(d: Date, m: number): Date {
-  return new Date(d.getTime() + m * 60_000);
-}
-
-/** Return the active trading session for the current WAT time, or null if between sessions. */
-function getActiveSession(): SessionConfig | null {
-  const now = new Date();
-  const watHour = (now.getUTCHours() + CONFIG.timezoneOffset) % 24;
-  return SESSIONS.find(s => watHour >= s.startHour && watHour < s.endHour) ?? null;
-}
-
-/** Return ms until the next session start (always > 0). */
-function msUntilNextSession(): number {
-  const now = new Date();
-  const watHour = (now.getUTCHours() + CONFIG.timezoneOffset) % 24;
-  const watSecOfDay = watHour * 3600 + now.getUTCMinutes() * 60 + now.getUTCSeconds();
-
-  let minSec = Infinity;
-  for (const s of SESSIONS) {
-    let secsUntil = s.startHour * 3600 - watSecOfDay;
-    if (secsUntil <= 0) secsUntil += 24 * 3600; // wrap to tomorrow
-    minSec = Math.min(minSec, secsUntil);
-  }
-  return minSec * 1000;
-}
-
-// ---- Scan all pairs, return highest-confidence signal ----
-
-async function scanBestSignal(sessionCfg: SessionConfig): Promise<TradeSession | null> {
+async function scanForSignal(): Promise<TradeSignal | null> {
   let sdk;
   try {
     sdk = await createSdk();
@@ -63,142 +60,129 @@ async function scanBestSignal(sessionCfg: SessionConfig): Promise<TradeSession |
   }
 
   try {
-    let best: { session: TradeSession; confidence: number } | null = null;
-
-    for (const pair of CONFIG.watchedPairs) {
-      const active = await resolveActive(sdk, pair);
-      if (!active) {
-        console.warn(`[scan] Unknown pair: ${pair}`);
-        continue;
-      }
-
-      const candles = await getCandles(sdk, active.id, sessionCfg.candleTimeframeSec, sessionCfg.candleCount);
-      if (candles.length < 30) continue;
-
-      const result = analyze(candles);
-      if (!result || result.confidence < CONFIG.minConfidence) {
-        console.log(`[scan] ${pair}: no signal (${result ? result.confidence + '%' : 'null'})`);
-        continue;
-      }
-
-      console.log(`[scan] ${pair}: ${result.direction} @ ${result.confidence}%`);
-
-      if (!best || result.confidence > best.confidence) {
-        const now = new Date();
-        const entryTime = addMinutes(now, CONFIG.prepMinutes);
-        // martingaleTimes: the two follow-up entry times shown in the signal
-        const martingaleTimes: [Date, Date] = [
-          addSeconds(entryTime, sessionCfg.expirySec),
-          addSeconds(entryTime, 2 * sessionCfg.expirySec),
-        ];
-        best = {
-          confidence: result.confidence,
-          session: { pair, direction: result.direction, confidence: result.confidence, entryTime, martingaleTimes },
-        };
-      }
+    const pair = CONFIG.pair;
+    const active = await resolveActive(sdk, pair);
+    if (!active) {
+      console.error(`[scan] Unknown pair: ${pair}`);
+      return null;
     }
 
-    if (best) {
-      console.log(`[scan] Best: ${best.session.pair} ${best.session.direction} @ ${best.session.confidence}%`);
-    } else {
-      console.log('[scan] No signals this window');
+    const candles = await getCandles(sdk, active.id, CONFIG.candleTimeframeSec, CONFIG.candleCount);
+    if (candles.length < 30) {
+      console.log(`[scan] ${pair}: insufficient candles (${candles.length})`);
+      return null;
     }
 
-    return best?.session ?? null;
+    const result = analyze(candles);
+    if (!result) {
+      console.log(`[scan] ${pair}: no consensus (need ≥3/4 votes)`);
+      return null;
+    }
+
+    console.log(`[scan] ${pair}: ${result.direction} @ ${result.confidence}% (${result.votes.totalCall}C / ${result.votes.totalPut}P)`);
+
+    return {
+      pair,
+      direction: result.direction,
+      confidence: result.confidence,
+      votes: result.votes,
+      timestamp: new Date(),
+    };
   } finally {
     if (sdk) await sdk.shutdown();
   }
 }
 
-// ---- Fetch latest price (close of most recent candle at given timeframe) ----
+// ---- Execute trade ----
 
-async function fetchPrice(pair: string, timeframeSec: number): Promise<number | null> {
+async function executeSignal(signal: TradeSignal): Promise<void> {
+  const { pair, direction } = signal;
+
   let sdk;
   try {
     sdk = await createSdk();
-  } catch {
-    return null;
+  } catch (err) {
+    console.error('[exec] SDK connect failed:', err);
+    await sendLog(`⚠️ Trade failed — SDK connection error on ${pair}`);
+    stats.errors++;
+    return;
   }
 
   try {
-    const active = await resolveActive(sdk, pair);
-    if (!active) return null;
-    const candles = await getCandles(sdk, active.id, timeframeSec, 2);
-    if (candles.length === 0) return null;
-    return candles[candles.length - 1].close;
-  } catch {
-    return null;
+    const active = await resolveActiveForTrade(sdk, pair);
+    if (!active) {
+      console.error(`[exec] Cannot resolve ${pair} for trading`);
+      await sendLog(`⚠️ Trade failed — cannot resolve ${pair}`);
+      stats.errors++;
+      return;
+    }
+
+    console.log(`[exec] Trading ${pair} ${direction}...`);
+
+    const { winningRound, results } = await runTradeSession(sdk, active, direction);
+
+    // Send result to Telegram
+    await sendTradeResult(pair, direction, results);
+
+    // Update stats
+    stats.totalSignals++;
+    if (winningRound >= 0) {
+      stats.won++;
+      const profit = results
+        .filter(t => t.result === 'WIN')
+        .reduce((s, t) => s + t.profitAmount, 0);
+      stats.profit += profit;
+
+      if (winningRound > 0) {
+        stats.smartRecoveryUsed++;
+        stats.smartRecoveryHelped++;
+      }
+
+      if (signal.confidence > stats.bestConfidence) stats.bestConfidence = signal.confidence;
+    } else if (results.some(t => t.result === 'ERROR')) {
+      stats.errors++;
+    } else {
+      stats.lost++;
+      const loss = results.reduce((s, t) => s + Math.abs(t.profitAmount), 0);
+      stats.profit -= loss;
+
+      if (results.length > 1) stats.smartRecoveryUsed++;
+
+      if (signal.confidence < stats.worstConfidence) stats.worstConfidence = signal.confidence;
+    }
+
+    // Log to console
+    console.log(`[exec] ${pair} ${direction}: ${winningRound >= 0 ? `WON (round ${winningRound})` : 'LOST'}`);
+  } catch (err) {
+    console.error('[exec] Trade session error:', err);
+    await sendLog(`⚠️ Trade error on ${pair}: ${(err as Error).message}`);
+    stats.errors++;
+    return;
   } finally {
     if (sdk) await sdk.shutdown();
   }
 }
 
-// ---- Monitor one level ----
+// ---- Daily summary check ----
 
-async function monitorLevel(
-  pair: string,
-  direction: 'call' | 'put',
-  entryTime: Date,
-  expiryTime: Date,
-  timeframeSec: number,
-): Promise<'WIN' | 'LOSS' | 'ERROR'> {
-  await sleep(msUntil(entryTime));
+async function checkDailySummary(): Promise<void> {
+  const today = new Date().getDate();
+  if (today !== lastSummaryDate && stats.totalSignals > 0) {
+    await sendDailySummary(stats);
 
-  const entryPrice = await fetchPrice(pair, timeframeSec);
-  if (entryPrice === null) {
-    console.error(`[${pair}] Failed to fetch entry price`);
-    return 'ERROR';
+    // Reset stats
+    stats.totalSignals = 0;
+    stats.won = 0;
+    stats.lost = 0;
+    stats.errors = 0;
+    stats.profit = 0;
+    stats.bestConfidence = 0;
+    stats.worstConfidence = 100;
+    stats.smartRecoveryUsed = 0;
+    stats.smartRecoveryHelped = 0;
+
+    lastSummaryDate = today;
   }
-  console.log(`[${pair}] Entry price: ${entryPrice}`);
-
-  await sleep(msUntil(expiryTime));
-
-  const exitPrice = await fetchPrice(pair, timeframeSec);
-  if (exitPrice === null) {
-    console.error(`[${pair}] Failed to fetch exit price`);
-    return 'ERROR';
-  }
-
-  const won = direction === 'call' ? exitPrice > entryPrice : exitPrice < entryPrice;
-  console.log(`[${pair}] Exit: ${exitPrice} → ${won ? 'WIN' : 'LOSS'}`);
-  return won ? 'WIN' : 'LOSS';
-}
-
-// ---- Monitor a full session (initial trade + up to 2 martingale levels) ----
-//
-//   Initial trade:  entry = session.entryTime,         expiry = martingaleTimes[0]
-//   Martingale 1:   entry = martingaleTimes[0],         expiry = martingaleTimes[1]
-//   Martingale 2:   entry = martingaleTimes[1],         expiry = martingaleTimes[1] + expirySec
-
-async function runMonitorSession(signal: TradeSession, sessionCfg: SessionConfig): Promise<void> {
-  const { pair, direction } = signal;
-  const mart2Expiry = addSeconds(signal.martingaleTimes[1], sessionCfg.expirySec);
-
-  const levels = [
-    { name: 'initial trade', entryTime: signal.entryTime,            expiryTime: signal.martingaleTimes[0] },
-    { name: 'martingale 1',  entryTime: signal.martingaleTimes[0],   expiryTime: signal.martingaleTimes[1] },
-    { name: 'martingale 2',  entryTime: signal.martingaleTimes[1],   expiryTime: mart2Expiry },
-  ];
-
-  let winnerName: string | null = null;
-  let levelsPlayed = 0;
-
-  for (const lvl of levels) {
-    if (!running) break;
-    levelsPlayed++;
-
-    const status = await monitorLevel(pair, direction, lvl.entryTime, lvl.expiryTime, sessionCfg.candleTimeframeSec);
-    console.log(`[${pair}] ${lvl.name}: ${status}`);
-
-    if (status !== 'LOSS') {
-      if (status === 'WIN') winnerName = lvl.name;
-      break;
-    }
-  }
-
-  const dirLabel = direction === 'call' ? 'BUY' : 'SELL';
-  await sendSummary(pair, dirLabel, winnerName, levelsPlayed);
-  console.log(`[${pair}] Done — ${winnerName ? 'WON on ' + winnerName : 'LOST (' + levelsPlayed + ' levels)'}`);
 }
 
 // ---- Main loop ----
@@ -210,47 +194,59 @@ async function main(): Promise<void> {
   }
 
   initTelegram();
-  await sendLog('🟢 VELTRIX v5 started');
+  await sendLog('🧠 IQBreaker AI started');
 
-  console.log('🚀 VELTRIX v5 — time-based sessions');
-  console.log(`   Pairs (${CONFIG.watchedPairs.length}): ${CONFIG.watchedPairs.join(', ')}`);
-  console.log(`   Sessions: ${SESSIONS.map(s => `${s.name} ${s.startHour}–${s.endHour}h (${s.expirySec / 60}m)`).join(' | ')}`);
+  console.log('🧠 IQBreaker AI — 24/7 Auto-Trading Bot');
+  console.log(`   Pair: ${CONFIG.pair}`);
+  console.log(`   Scan Interval: ${CONFIG.scanIntervalSec / 60}m`);
+  console.log(`   Expiry: ${CONFIG.expirySec / 60}m`);
+  console.log(`   Candle TF: ${CONFIG.candleTimeframeSec / 60}m`);
+  console.log(`   Risk: ${(CONFIG.riskFraction * 100).toFixed(1)}% per trade`);
+  console.log(`   Smart Recovery: ${CONFIG.smartRecovery ? `ON (${CONFIG.maxRecoveryRounds} rounds, ${CONFIG.recoveryMultiplier}×)` : 'OFF'}`);
 
   while (running) {
-    const sessionCfg = getActiveSession();
-
-    if (!sessionCfg) {
-      const wait = msUntilNextSession();
-      const mins = Math.round(wait / 60_000);
-      console.log(`[gate] Outside session hours — sleeping ${mins}min until next session`);
-      await sleep(wait);
-      continue;
-    }
-
     const windowStart = Date.now();
-    console.log(`[gate] ${sessionCfg.name} — scanning ${CONFIG.watchedPairs.length} pairs (${sessionCfg.candleTimeframeSec / 60}m candles)`);
 
-    const signal = await scanBestSignal(sessionCfg);
+    console.log(`[gate] Scanning ${CONFIG.pair}...`);
+
+    const signal = await scanForSignal();
 
     if (signal) {
-      const sent = await sendSignal(signal, sessionCfg);
+      // Send signal to Telegram
+      const sent = await sendSignal(signal);
+
       if (sent) {
-        runMonitorSession(signal, sessionCfg).catch(err =>
-          console.error(`[${signal.pair}] Monitor error:`, err)
-        );
+        console.log(`[gate] Signal sent: ${signal.direction} @ ${signal.confidence}%`);
+        // Execute the trade immediately
+        await executeSignal(signal);
       }
+    } else {
+      // No signal this window — optional: notify channel
+      console.log(`[gate] No signal for ${CONFIG.pair}`);
     }
 
+    // Check for daily summary rollover
+    await checkDailySummary();
+
+    // Gate: wait for the remaining interval
     if (running) {
       const elapsed = Date.now() - windowStart;
-      const remaining = Math.max(0, sessionCfg.expirySec * 1000 - elapsed);
-      console.log(`[gate] ${sessionCfg.name} — next scan in ${Math.round(remaining / 1000)}s`);
+      const remaining = Math.max(
+        CONFIG.scanIntervalSec * 1000 - elapsed,
+        CONFIG.expirySec * 1000, // ensure expiry has passed before next scan
+      );
+      const remainingSec = Math.round(remaining / 1000);
+      console.log(`[gate] Next scan in ${remainingSec}s`);
       await sleep(remaining);
     }
   }
 
-  await sendLog('🔴 VELTRIX stopped');
-  console.log('VELTRIX stopped gracefully');
+  // Send final summary before stopping
+  if (stats.totalSignals > 0) {
+    await sendDailySummary(stats);
+  }
+  await sendLog('🔴 IQBreaker stopped');
+  console.log('IQBreaker stopped gracefully');
 }
 
 main().catch(err => {
