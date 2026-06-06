@@ -3,15 +3,17 @@ import { ClientSdk, SsidAuthMethod, type BlitzOptionsActive } from '@quadcode-te
 
 /**
  * Creates an SDK instance connected to IQ Option.
+ * @param ssidOverride Optional SSID override for multi-account trading.
  * Caller is responsible for calling shutdown() when done.
  */
-export async function createSdk(): Promise<ClientSdk> {
+export async function createSdk(ssidOverride?: string): Promise<ClientSdk> {
+  const ssid = ssidOverride || CONFIG.ssid;
 
   const sdk = await Promise.race([
     ClientSdk.create(
       CONFIG.wsUrl,
       CONFIG.platformId,
-      new SsidAuthMethod(CONFIG.ssid),
+      new SsidAuthMethod(ssid),
       { host: CONFIG.host },
     ),
     new Promise<never>((_, reject) =>
